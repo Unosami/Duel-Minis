@@ -1,0 +1,41 @@
+# Publish a GitHub release (tag like v1.3.0) and this attaches module.json + duel-minis.zip to it.
+# Foundry installs from: https://github.com/Unosami/Duel-Minis/releases/latest/download/module.json
+name: Release module
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp version and download URL into module.json
+        working-directory: foundry-module/duel-minis
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          VERSION="${TAG#v}"
+          jq --arg v "$VERSION" \
+             --arg dl "https://github.com/$REPO/releases/download/$TAG/duel-minis.zip" \
+             '.version = $v | .download = $dl' module.json > module.tmp
+          mv module.tmp module.json
+
+      - name: Build zip
+        working-directory: foundry-module/duel-minis
+        run: zip -r "$GITHUB_WORKSPACE/duel-minis.zip" . -x 'packs/*'
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$TAG" \
+            foundry-module/duel-minis/module.json duel-minis.zip \
+            --repo "${{ github.repository }}" --clobber

@@ -14,10 +14,12 @@ The bridge runs on **the computer the reader is plugged into**, and that compute
 ## Setup: Windows DM PC + separate Foundry host (recommended table setup)
 
 **On the Foundry host:**
-1. Copy `foundry-module/duel-minis` into the host's Foundry `Data/modules` folder.
+1. In Foundry's setup screen, go to **Add-on Modules → Install Module** and paste this into **Manifest URL**:
+   `https://github.com/Unosami/Duel-Minis/releases/latest/download/module.json`
+   (Or copy `foundry-module/duel-minis` into the host's Foundry `Data/modules` folder by hand.)
 2. Enable **Duel Minis (NFC Miniatures)** in your world.
 
-Note: when you copy over a newer version of the module later, **don't delete its `packs` folder**. That folder holds your Mini Library.
+Note: when you copy over a newer version of the module later, **don't delete its `packs` folder**. That folder holds your Mini Library. Foundry's own **Update** button may replace the whole module folder, so copy `Data/modules/duel-minis/packs` somewhere safe before updating that way, and put it back afterwards if it is gone.
 
 **On the DM PC (the reader plugs in here):**
 1. Plug in the reader. Windows normally installs its driver by itself. If the reader isn't recognised, install the ACS driver: `Other software/ACS-Unified-MSI-Win-4320.zip` on the USB drive that came with the reader.

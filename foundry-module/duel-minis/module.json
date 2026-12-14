@@ -8,6 +8,9 @@
     "verified": "14.364"
   },
   "authors": [{ "name": "Willy D" }],
+  "url": "https://github.com/Unosami/Duel-Minis",
+  "manifest": "https://github.com/Unosami/Duel-Minis/releases/latest/download/module.json",
+  "download": "https://github.com/Unosami/Duel-Minis/releases/latest/download/duel-minis.zip",
   "esmodules": ["scripts/main.js"],
   "styles": ["styles/duel-minis.css"],
   "packs": [
