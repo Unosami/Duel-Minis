@@ -1,0 +1,730 @@
+/**
+ * Duel Minis — tap a physical mini (with an NFC sticker) on the reader to bring it into Foundry.
+ *
+ * The bridge (bridge/duel_minis_bridge.py) runs on the computer the reader is plugged into and sends tag
+ * events over a WebSocket. Only GM clients connect. A tag resolves to a Document in this order:
+ *   1. this world's assignment for the tag's UID (world setting)
+ *   2. a reference written onto the tag itself ("dm1|<uuid>|<name>"), which works across worlds
+ *   3. otherwise the GM is asked to assign it.
+ * Actors are placed as tokens, Items are given to the selected token's actor, Macros are run.
+ */
+const MODULE_ID = "duel-minis";
+const TAG_PREFIX = "dm1|";
+const TAG_TEXT_MAX = 130; // bytes; keeps the NDEF message within a 144-byte NTAG213
+const SUPPORTED = ["Actor", "Item", "Macro"];
+const LIBRARY = { Actor: `${MODULE_ID}.mini-library-actors`, Item: `${MODULE_ID}.mini-library-items` };
+const TYPE_ICONS = { Actor: "fa-solid fa-user", Item: "fa-solid fa-suitcase", Macro: "fa-solid fa-code" };
+const { DialogV2, ApplicationV2 } = foundry.applications.api;
+const TextEditorImpl = () => foundry.applications.ux.TextEditor.implementation;
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const notify = (level, msg) => ui.notifications[level](`Duel Minis: ${msg}`);
+
+/* -------------------------------------------- */
+/*  Settings & bindings                         */
+/* -------------------------------------------- */
+
+function registerSettings() {
+  game.settings.register(MODULE_ID, "bindings", {
+    scope: "world", config: false, type: Object, default: {},
+    onChange: () => BindingsManager.instance?.render()
+  });
+  game.settings.register(MODULE_ID, "bridgeUrl", {
+    name: "Bridge address",
+    hint: "Address of the NFC bridge on THIS computer. If Foundry is open at localhost, keep ws://127.0.0.1:8765. "
+      + "If you open Foundry from another computer's address (e.g. http://192.168.1.10:30000), use this computer's "
+      + "name or network IP instead, e.g. ws://DM-PC:8765 — browsers block http pages from reaching 127.0.0.1.",
+    scope: "client", config: true, type: String, default: "ws://127.0.0.1:8765",
+    onChange: () => Bridge.reconnect()
+  });
+  game.settings.register(MODULE_ID, "enabled", {
+    name: "Listen for NFC taps on this client",
+    hint: "Only GM clients listen. Turn off on GM computers that don't have the reader plugged in.",
+    scope: "client", config: true, type: Boolean, default: true,
+    onChange: () => Bridge.reconnect()
+  });
+  game.settings.register(MODULE_ID, "targetScene", {
+    name: "Place tokens on",
+    scope: "world", config: true, type: String, default: "active",
+    choices: { active: "The active scene (what players see)", viewed: "The scene I'm currently viewing" }
+  });
+  game.settings.register(MODULE_ID, "existingBehavior", {
+    name: "When the mini is already on the scene",
+    hint: "Smart: player characters and other linked actors are highlighted instead of duplicated; monsters (unlinked) get another token.",
+    scope: "world", config: true, type: String, default: "smart",
+    choices: {
+      smart: "Smart (highlight linked, add unlinked)",
+      add: "Always add another token",
+      highlight: "Highlight the existing token",
+      toggle: "Remove it (tap again to take it off the scene)"
+    }
+  });
+  game.settings.register(MODULE_ID, "hidden", {
+    name: "Place tokens hidden",
+    hint: "Hidden tokens are only visible to the GM until revealed.",
+    scope: "world", config: true, type: Boolean, default: false
+  });
+  game.settings.registerMenu(MODULE_ID, "manager", {
+    name: "NFC minis", label: "Manage minis", icon: "fa-solid fa-chess-knight",
+    hint: "See which NFC tags are assigned to what, reassign them, and write them for use in other worlds.",
+    type: BindingsManager, restricted: true
+  });
+}
+
+const Bindings = {
+  all() {
+    const all = foundry.utils.deepClone(game.settings.get(MODULE_ID, "bindings") ?? {});
+    for (const b of Object.values(all)) if (b.actorUuid && !b.uuid) b.uuid = b.actorUuid; // v1.0 format
+    return all;
+  },
+  get(uid) { return this.all()[uid] ?? null; },
+  async set(uid, data) {
+    const all = this.all();
+    all[uid] = { ...all[uid], ...data };
+    delete all[uid].actorUuid;
+    await game.settings.set(MODULE_ID, "bindings", all);
+  },
+  async remove(uid) {
+    const all = this.all();
+    delete all[uid];
+    await game.settings.set(MODULE_ID, "bindings", all);
+  }
+};
+
+/* -------------------------------------------- */
+/*  Bridge connection                           */
+/* -------------------------------------------- */
+
+const Bridge = {
+  socket: null,
+  connected: false,
+  reader: null,
+  retryMs: 1000,
+  timer: null,
+  warnedOffline: false,
+  requests: new Map(),
+
+  shouldConnect() {
+    return game.user.isGM && game.settings.get(MODULE_ID, "enabled");
+  },
+
+  connect() {
+    clearTimeout(this.timer);
+    if (!this.shouldConnect()) return;
+    const url = game.settings.get(MODULE_ID, "bridgeUrl");
+    let ws;
+    try { ws = new WebSocket(url); }
+    catch (err) { console.error(`${MODULE_ID} | Bad bridge URL ${url}`, err); return; }
+    this.socket = ws;
+
+    ws.addEventListener("open", () => {
+      this.connected = true;
+      this.retryMs = 1000;
+      this.warnedOffline = false;
+      console.log(`${MODULE_ID} | Connected to NFC bridge at ${url}`);
+      BindingsManager.instance?.render();
+    });
+    ws.addEventListener("message", ev => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "status") {
+        const had = this.reader;
+        this.reader = msg.reader;
+        if (msg.reader && !had) notify("info", `NFC reader ready (${msg.reader}).`);
+        else if (!msg.reader && had) notify("warn", "NFC reader disconnected.");
+        BindingsManager.instance?.render();
+      }
+      else if (msg.type === "tag" && msg.uid) onTag(msg.uid, msg.text);
+      else if (msg.type === "writeResult") this.requests.get(msg.id)?.(msg);
+    });
+    ws.addEventListener("close", () => {
+      if (this.socket !== ws) return; // superseded by a reconnect
+      const wasConnected = this.connected;
+      this.connected = false;
+      this.reader = null;
+      this.socket = null;
+      BindingsManager.instance?.render();
+      if (wasConnected) notify("warn", "lost connection to the NFC bridge. Retrying…");
+      else if (!this.warnedOffline) {
+        this.warnedOffline = true;
+        console.warn(`${MODULE_ID} | NFC bridge not reachable at ${url}. Is the bridge running on this computer? `
+          + "If Foundry is open at a network address (not localhost), set the bridge address to this computer's name or IP. Retrying in the background.");
+      }
+      if (this.shouldConnect()) {
+        this.timer = setTimeout(() => this.connect(), this.retryMs);
+        this.retryMs = Math.min(this.retryMs * 2, 15000);
+      }
+    });
+  },
+
+  reconnect() {
+    clearTimeout(this.timer);
+    const old = this.socket;
+    this.socket = null;
+    this.connected = false;
+    this.reader = null;
+    old?.close();
+    this.retryMs = 1000;
+    this.connect();
+    BindingsManager.instance?.render();
+  },
+
+  /** Ask the bridge to write text to a tag; resolves with the bridge's writeResult message. */
+  write({ uid = null, text = null, timeout = 20 }) {
+    if (!this.connected) return Promise.resolve({ ok: false, error: "not connected to the NFC bridge" });
+    const id = foundry.utils.randomID();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => finish({ ok: false, error: "no answer from the bridge" }), (timeout + 5) * 1000);
+      const finish = msg => { clearTimeout(timer); this.requests.delete(id); resolve(msg); };
+      this.requests.set(id, finish);
+      this.socket.send(JSON.stringify({ type: "write", id, uid, text, timeout }));
+    });
+  }
+};
+
+/* -------------------------------------------- */
+/*  Tap handling                                */
+/* -------------------------------------------- */
+
+let busy = false; // ignore taps while a dialog, placement or tag write is in progress
+
+async function onTag(uid, text) {
+  if (busy) return;
+  busy = true;
+  try {
+    const doc = await resolveTag(uid, text);
+    if (doc) await useDocument(doc);
+  } catch (err) {
+    console.error(`${MODULE_ID} |`, err);
+    notify("error", err.message);
+  } finally {
+    busy = false;
+  }
+}
+
+function parseTagText(text) {
+  if (!text?.startsWith(TAG_PREFIX)) return null;
+  const [uuid, ...name] = text.slice(TAG_PREFIX.length).split("|");
+  return { uuid, name: name.join("|") };
+}
+
+/** Resolve a reference written on a tag: by uuid, or (in another world) by name and type. */
+async function resolveTagRef(ref) {
+  if (!ref) return null;
+  let doc = null;
+  try { doc = await fromUuid(ref.uuid); } catch { /* pack missing in this world */ }
+  if (!doc && ref.name) {
+    const type = foundry.utils.parseUuid(ref.uuid)?.type;
+    const collection = { Actor: game.actors, Item: game.items, Macro: game.macros }[type];
+    doc = collection?.getName(ref.name) ?? null;
+  }
+  return doc;
+}
+
+/** What a saved entry currently stands for: {doc, source: "world"|"tag", worldDoc, tagDoc}. */
+async function effectiveDoc(b) {
+  const worldDoc = b?.uuid ? await fromUuid(b.uuid).catch(() => null) : null;
+  const tagUuid = b?.choice?.use === "tag" ? b.choice.tagUuid : b?.tag?.uuid;
+  const tagName = b?.choice?.use === "tag" ? b.choice.tagName : b?.tag?.name;
+  const tagDoc = tagUuid ? await resolveTagRef({ uuid: tagUuid, name: tagName }) : null;
+  if (worldDoc && tagDoc && b.choice?.use === "tag") return { doc: tagDoc, source: "tag", worldDoc, tagDoc };
+  if (worldDoc) return { doc: worldDoc, source: "world", worldDoc, tagDoc };
+  return { doc: tagDoc, source: tagDoc ? "tag" : null, worldDoc, tagDoc };
+}
+
+/** Choice to store when the GM explicitly assigns something in this world to a sticker that carries data. */
+function explicitChoice(b, uuid) {
+  if (uuid === b?.uuid) return b.choice ?? null;
+  return b?.tag ? { use: "world", tagUuid: b.tag.uuid, tagName: b.tag.name } : null;
+}
+
+/** Do the world assignment and the sticker refer to the same mini (e.g. a world actor and its library copy)? */
+function sameMini(binding, worldDoc, ref, tagDoc) {
+  if (worldDoc.uuid === tagDoc.uuid) return true;
+  const mine = new Set([binding.uuid, binding.written, worldDoc.uuid, worldDoc._stats?.compendiumSource,
+    worldDoc.getFlag?.(MODULE_ID, "sourceUuid")].filter(Boolean));
+  return [ref.uuid, tagDoc.uuid, tagDoc._stats?.compendiumSource, tagDoc.getFlag?.(MODULE_ID, "sourceUuid")]
+    .some(u => u && mine.has(u));
+}
+
+/** The world assignment and the sticker disagree: ask which this mini should be here. Returns "world" | "tag" | null. */
+async function promptChoice(binding, worldDoc, tagDoc) {
+  const card = (doc, what) => `<div class="dm-choice"><img src="${esc(doc.img)}" width="48" height="48">
+    <div><b>${esc(doc.name)}</b><br><small>${what} · ${doc.documentName}${doc.pack ? " (compendium)" : ""}</small></div></div>`;
+  return DialogV2.wait({
+    window: { title: "Which mini is this?", icon: "fa-solid fa-right-left" },
+    classes: ["duel-minis-assign"],
+    position: { width: 460 },
+    content: `<p>This mini${binding.label ? ` (<b>${esc(binding.label)}</b>)` : ""} means two different things:</p>
+      ${card(worldDoc, "assigned in this world")}${card(tagDoc, "written on the sticker")}
+      <p class="hint">Your choice is remembered for this world. Change it any time in Manage minis.</p>`,
+    buttons: [
+      { action: "world", label: `Use ${worldDoc.name}`, icon: "fa-solid fa-globe", default: true },
+      { action: "tag", label: `Use ${tagDoc.name}`, icon: "fa-solid fa-tag" }
+    ]
+  });
+}
+
+async function resolveTag(uid, text) {
+  let binding = Bindings.get(uid);
+  const ref = parseTagText(text);
+  if (ref && (binding?.tag?.uuid !== ref.uuid || binding?.tag?.name !== ref.name)) {
+    await Bindings.set(uid, { tag: { uuid: ref.uuid, name: ref.name } }); // so it's listed in Manage minis
+    binding = Bindings.get(uid);
+  }
+  let worldDoc = null;
+  if (binding?.uuid) {
+    worldDoc = await fromUuid(binding.uuid).catch(() => null);
+    if (!worldDoc) notify("warn", `the document assigned to "${binding.label || uid}" no longer exists.`);
+  }
+  const tagDoc = await resolveTagRef(ref);
+
+  // Both exist and disagree: use the remembered choice for this sticker's contents, or ask.
+  if (worldDoc && tagDoc && !sameMini(binding, worldDoc, ref, tagDoc)) {
+    let use = binding.choice?.tagUuid === ref.uuid ? binding.choice.use : null;
+    if (!use) {
+      use = await promptChoice(binding, worldDoc, tagDoc);
+      if (!use) return null;
+      await Bindings.set(uid, { choice: { use, tagUuid: ref.uuid, tagName: ref.name || tagDoc.name } });
+    }
+    return use === "tag" ? tagDoc : worldDoc;
+  }
+  if (worldDoc) return worldDoc;
+  if (tagDoc) return tagDoc;
+  if (ref) notify("warn", `this mini says it's "${ref.name || ref.uuid}", but that isn't available in this world. Pick something for it.`);
+
+  // Nothing usable: ask.
+  const picked = await promptAssign(uid, { label: binding?.label || ref?.name || "" });
+  if (!picked) return null;
+  await Bindings.set(uid, picked);
+  const doc = await fromUuid(picked.uuid);
+  notify("info", `mini assigned to ${doc.name}.`);
+  return doc;
+}
+
+/** Do the thing a tapped mini means: place an Actor, give an Item, run a Macro. */
+async function useDocument(doc) {
+  switch (doc.documentName) {
+    case "Actor": return placeActor(await worldCopy(doc));
+    case "Item": return giveItem(doc);
+    case "Macro": return doc.execute();
+    default: notify("warn", `don't know what to do with a ${doc.documentName}.`);
+  }
+}
+
+/** Compendium Actors can't be placed directly: reuse an earlier import, or import it now. */
+async function worldCopy(doc) {
+  if (!doc.pack) return doc;
+  const existing = game.actors.find(a => a._stats?.compendiumSource === doc.uuid);
+  if (existing) return existing;
+  const imported = await game.actors.importFromCompendium(doc.compendium, doc.id);
+  notify("info", `imported ${imported.name} into this world.`);
+  return imported;
+}
+
+/* -------------------------------------------- */
+/*  Assign dialog                               */
+/* -------------------------------------------- */
+
+/** Ask the GM what a tag should be: pick an actor, or drag in any Actor/Item/Macro. Returns {uuid,label} or null. */
+async function promptAssign(uid, { label = "", currentUuid = null, title = "New mini detected" } = {}) {
+  const actors = game.actors.filter(a => a.isOwner);
+  const byType = Object.groupBy(actors, a => a.type);
+  const typeOrder = Object.keys(byType).sort((a, b) => (a === "character" ? -1 : b === "character" ? 1 : a.localeCompare(b)));
+  const typeLabel = t => game.i18n.localize(CONFIG.Actor.typeLabels?.[t] ?? t);
+  let current = currentUuid ? await fromUuid(currentUuid) : null;
+  const options = (current && !actors.includes(current)
+    ? `<option value="${current.uuid}" selected>${esc(current.name)} (${current.documentName})</option>` : "")
+    + typeOrder.map(t => `<optgroup label="${esc(typeLabel(t))}">${
+      byType[t].sort((a, b) => a.name.localeCompare(b.name))
+        .map(a => `<option value="${a.uuid}" ${a === current ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</optgroup>`).join("");
+
+  const result = await DialogV2.prompt({
+    window: { title, icon: "fa-solid fa-chess-knight" },
+    classes: ["duel-minis-assign"],
+    position: { width: 440 },
+    content: `
+      <p>Tag <span class="dm-uid">${esc(uid)}</span>: what is this mini?</p>
+      <div class="dm-drop"><i class="fa-solid fa-hand-pointer"></i> Drag an <b>Actor</b>, <b>Item</b> or <b>Macro</b> here
+        from the sidebar or a compendium, or choose an actor below.</div>
+      <div class="form-group"><label>Assign to</label>
+        <div class="form-fields"><select name="uuid" autofocus>${options}</select></div></div>
+      <div class="form-group"><label>Mini label</label>
+        <div class="form-fields"><input type="text" name="label" value="${esc(label)}" placeholder="optional, e.g. 'Red dragon mini'"></div></div>`,
+    render: (event, dialog) => {
+      const zone = dialog.element.querySelector(".dm-drop");
+      const select = dialog.element.querySelector("select[name=uuid]");
+      zone.addEventListener("dragover", e => { e.preventDefault(); zone.classList.add("hover"); });
+      zone.addEventListener("dragleave", () => zone.classList.remove("hover"));
+      zone.addEventListener("drop", async e => {
+        e.preventDefault();
+        zone.classList.remove("hover");
+        const doc = await docFromDrop(e);
+        if (!doc) return;
+        select.querySelector("option.dm-dropped")?.remove();
+        select.insertAdjacentHTML("afterbegin",
+          `<option class="dm-dropped" value="${doc.uuid}">${esc(doc.name)} (${doc.documentName}${doc.pack ? ", compendium" : ""})</option>`);
+        select.value = doc.uuid;
+        zone.innerHTML = `<i class="${TYPE_ICONS[doc.documentName]}"></i> ${esc(doc.name)}`;
+      });
+    },
+    ok: {
+      label: "Assign", icon: "fa-solid fa-check",
+      callback: (event, button) => ({ uuid: button.form.elements.uuid.value, label: button.form.elements.label.value.trim() })
+    }
+  });
+  if (!result?.uuid) return null;
+  return result;
+}
+
+async function docFromDrop(event) {
+  const data = TextEditorImpl().getDragEventData(event);
+  if (!data?.uuid || !SUPPORTED.includes(data.type)) {
+    notify("warn", "drop an Actor, Item or Macro.");
+    return null;
+  }
+  return fromUuid(data.uuid);
+}
+
+/* -------------------------------------------- */
+/*  Actors → tokens                             */
+/* -------------------------------------------- */
+
+function getTargetScene() {
+  return game.settings.get(MODULE_ID, "targetScene") === "viewed"
+    ? (canvas.scene ?? game.scenes.active)
+    : (game.scenes.active ?? canvas.scene);
+}
+
+async function placeActor(actor) {
+  const scene = getTargetScene();
+  if (!scene) return notify("warn", "there is no active scene to place the token on.");
+  const onCanvas = scene === canvas.scene;
+
+  const existing = scene.tokens.filter(t => t.actorId === actor.id);
+  if (existing.length) {
+    let mode = game.settings.get(MODULE_ID, "existingBehavior");
+    if (mode === "smart") mode = actor.prototypeToken.actorLink ? "highlight" : "add";
+    if (mode === "highlight") {
+      const tok = existing[0];
+      if (onCanvas && tok.object) {
+        tok.object.control({ releaseOthers: true });
+        const c = tok.object.center;
+        canvas.animatePan({ x: c.x, y: c.y });
+        canvas.ping(c);
+      }
+      return notify("info", `${tok.name} is already on ${scene.name}.`);
+    }
+    if (mode === "toggle") {
+      const tok = existing.at(-1);
+      await tok.delete();
+      return notify("info", `removed ${tok.name} from ${scene.name}.`);
+    }
+  }
+
+  // Centre of the GM's view if they're looking at that scene, otherwise the scene's centre.
+  const rect = scene.dimensions.sceneRect;
+  const centre = onCanvas
+    ? { x: Math.clamp(canvas.stage.pivot.x, rect.left, rect.right), y: Math.clamp(canvas.stage.pivot.y, rect.top, rect.bottom) }
+    : { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+
+  const extra = { hidden: game.settings.get(MODULE_ID, "hidden") };
+  if (onCanvas && canvas.level?.id) extra.level = canvas.level.id; // v14 scene levels: use the level being viewed
+  const tokenDoc = await actor.getTokenDocument(extra, { parent: scene });
+  const { x, y } = findFreeSpot(scene, tokenDoc, centre);
+  tokenDoc.updateSource({ x, y });
+  const [created] = await scene.createEmbeddedDocuments("Token", [tokenDoc.toObject()]);
+  if (!created) return;
+  if (onCanvas) {
+    const size = scene.dimensions.size;
+    canvas.ping({ x: x + (created.width * size) / 2, y: y + (created.height * size) / 2 });
+  }
+  notify("info", `placed ${created.name} on ${scene.name}.`);
+}
+
+/** Spiral outward from `centre` over grid cells until we find a spot not overlapping another token. */
+function findFreeSpot(scene, tokenDoc, centre) {
+  const size = scene.dimensions.size;
+  const w = tokenDoc.width * size;
+  const h = tokenDoc.height * size;
+  const rect = scene.dimensions.sceneRect;
+  const others = scene.tokens.map(t => ({ x: t.x, y: t.y, w: t.width * size, h: t.height * size }));
+  const overlaps = (x, y) => others.some(o => x < o.x + o.w - 1 && x + w > o.x + 1 && y < o.y + o.h - 1 && y + h > o.y + 1);
+  const inside = (x, y) => x >= rect.left && y >= rect.top && x + w <= rect.right && y + h <= rect.bottom;
+  const snap = (x, y) => tokenDoc.getSnappedPosition({ x, y });
+
+  const start = snap(centre.x - w / 2, centre.y - h / 2);
+  for (let ring = 0; ring <= 12; ring++) {
+    for (let dx = -ring; dx <= ring; dx++) {
+      for (let dy = -ring; dy <= ring; dy++) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+        const p = snap(start.x + dx * size, start.y + dy * size);
+        if (inside(p.x, p.y) && !overlaps(p.x, p.y)) return p;
+      }
+    }
+  }
+  return start;
+}
+
+/* -------------------------------------------- */
+/*  Items → inventory                           */
+/* -------------------------------------------- */
+
+/** Give an item to the actors of the selected tokens, or ask which character gets it. */
+async function giveItem(item) {
+  let targets = [...new Set(canvas.tokens?.controlled.map(t => t.actor).filter(a => a?.isOwner) ?? [])];
+  if (!targets.length) {
+    const candidates = game.actors.filter(a => a.hasPlayerOwner || a.type === "character")
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (!candidates.length) return notify("warn", `select a token to give ${item.name} to.`);
+    const uuid = await DialogV2.prompt({
+      window: { title: `Give ${item.name} to…`, icon: "fa-solid fa-suitcase" },
+      content: `<div class="form-group"><label>Character</label><div class="form-fields"><select name="actor">${
+        candidates.map(a => `<option value="${a.uuid}">${esc(a.name)}</option>`).join("")}</select></div></div>
+        <p class="hint">Tip: select a token first and the item goes straight to it.</p>`,
+      ok: { label: "Give", icon: "fa-solid fa-hand-holding", callback: (e, button) => button.form.elements.actor.value }
+    });
+    const actor = uuid && await fromUuid(uuid);
+    if (!actor) return;
+    targets = [actor];
+  }
+  const data = game.items.fromCompendium(item, { clearFolder: true });
+  for (const actor of targets) await actor.createEmbeddedDocuments("Item", [data]);
+  notify("info", `gave ${item.name} to ${targets.map(a => a.name).join(", ")}.`);
+}
+
+/* -------------------------------------------- */
+/*  Library & tag writing (portable minis)      */
+/* -------------------------------------------- */
+
+/** Copy a world Actor/Item into the module's library compendium (shared by every world). Returns the library doc. */
+async function saveToLibrary(doc) {
+  const pack = game.packs.get(LIBRARY[doc.documentName]);
+  if (!pack) throw new Error(`the Duel Minis library isn't available in this world (it's for ${game.system.id === "dnd5e" ? "this system" : "D&D 5e worlds"}).`);
+  if (pack.locked) await pack.configure({ locked: false });
+  const index = await pack.getIndex({ fields: [`flags.${MODULE_ID}.sourceUuid`] });
+  const old = index.find(e => foundry.utils.getProperty(e, `flags.${MODULE_ID}.sourceUuid`) === doc.uuid);
+  const data = doc.toCompendium(pack, { clearFolder: true });
+  data._id = old?._id ?? doc.id; // stable id → the uuid written on tags stays valid when you re-save
+  foundry.utils.setProperty(data, `flags.${MODULE_ID}.sourceUuid`, doc.uuid);
+  const cls = pack.documentClass;
+  if (old) await cls.deleteDocuments([old._id], { pack: pack.collection });
+  return cls.create(data, { pack: pack.collection, keepId: true });
+}
+
+function tagTextFor(uuid, name) {
+  const enc = new TextEncoder();
+  let text = `${TAG_PREFIX}${uuid}|${name}`;
+  while (enc.encode(text).length > TAG_TEXT_MAX && name.length) {
+    name = name.slice(0, -1);
+    text = `${TAG_PREFIX}${uuid}|${name}`;
+  }
+  return text;
+}
+
+/** Write a tag so it carries its document with it into other worlds. */
+async function writeTag(uid) {
+  const binding = Bindings.get(uid);
+  const { doc } = await effectiveDoc(binding);
+  if (!doc) return notify("warn", "assign this mini to something first.");
+  if (!Bridge.connected || !Bridge.reader) return notify("warn", "the NFC reader isn't connected.");
+  if (busy) return notify("warn", "finish what you're doing first.");
+  busy = true; // taps that happen while we're writing shouldn't also place a token
+  try {
+    await _writeTag(uid, binding, doc);
+  } finally {
+    busy = false;
+  }
+}
+
+async function _writeTag(uid, binding, doc) {
+  let target = doc;
+  if (!doc.pack && LIBRARY[doc.documentName]) {
+    const choice = await DialogV2.wait({
+      window: { title: "Make this mini portable", icon: "fa-solid fa-tag" },
+      content: `<p><b>${esc(doc.name)}</b> lives in this world only. Save a copy to the <b>Duel Minis Library</b>
+        compendium so the mini works in any D&amp;D 5e world?</p>
+        <p class="hint">The tag stores a link to the library copy (tags are far too small for the whole sheet).
+        Run this again after levelling up to refresh the library copy. Other worlds fall back to matching by name.</p>`,
+      buttons: [
+        { action: "library", label: "Save to library & write", icon: "fa-solid fa-book", default: true },
+        { action: "name", label: "Just write (match by name)", icon: "fa-solid fa-tag" }
+      ]
+    });
+    if (!choice) return;
+    if (choice === "library") {
+      target = await saveToLibrary(doc);
+      notify("info", `saved ${doc.name} to the Duel Minis Library.`);
+    }
+  }
+
+  notify("info", `place the ${binding.label || doc.name} mini on the reader to write it…`);
+  const res = await Bridge.write({ uid, text: tagTextFor(target.uuid, doc.name) });
+  if (!res.ok) return notify("error", `couldn't write the tag: ${res.error}`);
+  await Bindings.set(uid, { written: target.uuid, choice: null, tag: { uuid: target.uuid, name: doc.name } });
+  notify("info", `wrote ${doc.name} to the tag. It now works in other worlds too.`);
+}
+
+/* -------------------------------------------- */
+/*  Manager window                              */
+/* -------------------------------------------- */
+
+class BindingsManager extends ApplicationV2 {
+  static instance = null;
+
+  static DEFAULT_OPTIONS = {
+    id: "duel-minis-manager",
+    classes: ["duel-minis-manager"],
+    window: { title: "Duel Minis: NFC minis", icon: "fa-solid fa-chess-knight", resizable: true },
+    position: { width: 640, height: "auto" },
+    actions: {
+      use: BindingsManager.#onUse,
+      reassign: BindingsManager.#onReassign,
+      write: BindingsManager.#onWrite,
+      flip: BindingsManager.#onFlip,
+      remove: BindingsManager.#onRemove,
+      reconnect: () => Bridge.reconnect()
+    }
+  };
+
+  constructor(options) {
+    super(options);
+    BindingsManager.instance = this;
+  }
+
+  async _prepareContext() {
+    const rows = await Promise.all(Object.entries(Bindings.all()).map(async ([uid, b]) => {
+      const { doc, source, worldDoc } = await effectiveDoc(b);
+      return {
+        uid, label: b.label, name: doc?.name ?? (b.tag?.name ? `⚠ ${b.tag.name} (not in this world)` : "⚠ missing"),
+        missing: !doc, img: doc?.img ?? "icons/svg/mystery-man.svg", type: doc?.documentName ?? "",
+        written: !!b.written, fromTag: source === "tag" && !worldDoc,
+        worldName: worldDoc?.name ?? "", choice: (worldDoc && b.choice) || null
+      };
+    }));
+    rows.sort((a, b) => (a.label || a.name).localeCompare(b.label || b.name));
+    return { rows };
+  }
+
+  async _renderHTML({ rows }) {
+    let dot = "", status;
+    const url = esc(game.settings.get(MODULE_ID, "bridgeUrl"));
+    if (!game.settings.get(MODULE_ID, "enabled")) status = "Listening is turned off for this client (module settings).";
+    else if (!Bridge.connected) status = `Bridge not connected (${url}). Is the bridge running on this computer? `
+      + "If you opened Foundry at a network address rather than localhost, set <i>Bridge address</i> in the module settings to this computer's name or IP.";
+    else if (!Bridge.reader) { dot = "warn"; status = "Bridge connected, but no NFC reader is plugged in."; }
+    else { dot = "ok"; status = `Ready: ${esc(Bridge.reader)}. Tap a mini to use it; tap an unknown mini to assign it.`; }
+
+    const body = rows.length
+      ? rows.map(r => `<tr data-uid="${esc(r.uid)}">
+          <td><img src="${esc(r.img)}" width="32" height="32" style="border:none"></td>
+          <td>${esc(r.label || r.name)}${r.label ? `<br><small>${esc(r.name)}</small>` : ""}${r.choice ? `<br><small class="dm-choice-note">
+              ${r.choice.use === "tag" ? `<b>Using the sticker's ${esc(r.choice.tagName)}</b>, not this world's ${esc(r.worldName)}`
+                : `<b>Using this world's ${esc(r.worldName)}</b>, not the sticker's ${esc(r.choice.tagName)}`}
+              <a data-action="flip" data-tooltip="Switch which one this mini uses"><i class="fa-solid fa-right-left"></i> switch</a></small>` : ""}</td>
+          <td>${r.type ? `<i class="${TYPE_ICONS[r.type]}" data-tooltip="${r.type}"></i>` : ""}
+              ${r.fromTag ? `<i class="fa-solid fa-sd-card" data-tooltip="Comes from the sticker (not assigned in this world)"></i>`
+                : r.written ? `<i class="fa-solid fa-tag" data-tooltip="Written to the tag: works in other worlds"></i>` : ""}</td>
+          <td class="dm-uid">${esc(r.uid)}</td>
+          <td class="dm-actions">
+            ${r.missing ? "" : `<a data-action="use" data-tooltip="Use now (place / give / run)"><i class="fa-solid fa-play"></i></a>`}
+            <a data-action="reassign" data-tooltip="Reassign (or drag an Actor, Item or Macro onto this row)"><i class="fa-solid fa-pen-to-square"></i></a>
+            ${r.missing ? "" : `<a data-action="write" data-tooltip="Write to tag (use this mini in other worlds)"><i class="fa-solid fa-tag"></i></a>`}
+            <a data-action="remove" data-tooltip="Forget this tag"><i class="fa-solid fa-trash"></i></a>
+          </td></tr>`).join("")
+      : `<tr><td colspan="5" class="dm-empty">No minis assigned yet. Tap a mini with an NFC sticker on the reader to assign it.</td></tr>`;
+
+    const div = document.createElement("div");
+    div.innerHTML = `
+      <div class="dm-status"><span class="dm-dot ${dot}"></span><span>${status}</span>
+        <button type="button" data-action="reconnect" style="margin-left:auto;flex:0 0 auto;width:auto"><i class="fa-solid fa-rotate"></i> Reconnect</button></div>
+      <p class="hint">Reassign a mini with <i class="fa-solid fa-pen-to-square"></i> or by dragging an Actor, Item or Macro onto its row.
+        <i class="fa-solid fa-right-left"></i> switches between this world's assignment and what's written on the sticker.
+        <i class="fa-solid fa-tag"></i> writes the mini's identity onto the sticker so it works in your other worlds.</p>
+      <table><thead><tr><th></th><th>Mini</th><th></th><th>Tag UID</th><th></th></tr></thead><tbody>${body}</tbody></table>`;
+    return div;
+  }
+
+  _replaceHTML(result, content) {
+    content.replaceChildren(result);
+  }
+
+  _onRender(context, options) {
+    super._onRender?.(context, options);
+    for (const row of this.element.querySelectorAll("tr[data-uid]")) {
+      row.addEventListener("dragover", e => { e.preventDefault(); row.classList.add("dm-drop-hover"); });
+      row.addEventListener("dragleave", () => row.classList.remove("dm-drop-hover"));
+      row.addEventListener("drop", async e => {
+        e.preventDefault();
+        row.classList.remove("dm-drop-hover");
+        const doc = await docFromDrop(e);
+        if (!doc) return;
+        const b = Bindings.get(row.dataset.uid);
+        await Bindings.set(row.dataset.uid, { uuid: doc.uuid, written: null, choice: explicitChoice(b, doc.uuid) });
+        notify("info", `mini reassigned to ${doc.name}.`);
+      });
+    }
+  }
+
+  _onClose(options) {
+    super._onClose(options);
+    if (BindingsManager.instance === this) BindingsManager.instance = null;
+  }
+
+  static async #onUse(event, target) {
+    const b = Bindings.get(target.closest("tr").dataset.uid);
+    if (!b) return;
+    const { doc } = await effectiveDoc(b);
+    if (doc) await useDocument(doc);
+  }
+
+  static async #onFlip(event, target) {
+    const uid = target.closest("tr").dataset.uid;
+    const b = Bindings.get(uid);
+    if (!b?.choice) return;
+    await Bindings.set(uid, { choice: { ...b.choice, use: b.choice.use === "tag" ? "world" : "tag" } });
+  }
+
+  static async #onReassign(event, target) {
+    const uid = target.closest("tr").dataset.uid;
+    const b = Bindings.get(uid);
+    const { doc } = await effectiveDoc(b);
+    const picked = await promptAssign(uid, { label: b?.label, currentUuid: b?.uuid ?? doc?.uuid, title: "Reassign mini" });
+    if (!picked) return;
+    const same = picked.uuid === b?.uuid;
+    await Bindings.set(uid, { ...picked, written: same ? b.written : null, choice: explicitChoice(b, picked.uuid) });
+  }
+
+  static async #onWrite(event, target) {
+    try { await writeTag(target.closest("tr").dataset.uid); }
+    catch (err) { console.error(`${MODULE_ID} |`, err); notify("error", err.message); }
+  }
+
+  static async #onRemove(event, target) {
+    const uid = target.closest("tr").dataset.uid;
+    const b = Bindings.get(uid);
+    const note = b?.tag ? `<p class="hint">The sticker still carries ${esc(b.tag.name || "its own data")}, so it will reappear here the next time it's tapped.</p>` : "";
+    const ok = await DialogV2.confirm({ window: { title: "Forget tag?" }, content: `<p>Forget tag <code>${esc(uid)}</code> in this world?</p>${note}` });
+    if (ok) await Bindings.remove(uid);
+  }
+}
+
+/* -------------------------------------------- */
+/*  Hooks & API                                 */
+/* -------------------------------------------- */
+
+Hooks.once("init", registerSettings);
+
+Hooks.once("ready", () => {
+  game.modules.get(MODULE_ID).api = {
+    /** Pretend a tag was tapped — handy for testing without the reader. */
+    simulateTap: (uid, text = null) => onTag(String(uid).toUpperCase(), text),
+    openManager: () => new BindingsManager().render({ force: true }),
+    bindings: () => Bindings.all(),
+    writeTag,
+    saveToLibrary,
+    reconnect: () => Bridge.reconnect(),
+    get status() { return { connected: Bridge.connected, reader: Bridge.reader }; }
+  };
+  Bridge.connect();
+});

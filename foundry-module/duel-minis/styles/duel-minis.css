@@ -1,0 +1,16 @@
+.duel-minis-manager .window-content { gap: 0.5rem; }
+.duel-minis-manager .dm-status { display: flex; align-items: center; gap: 0.5rem; }
+.duel-minis-manager .dm-dot { width: 10px; height: 10px; border-radius: 50%; background: #b33; flex: none; }
+.duel-minis-manager .dm-dot.ok { background: #3a3; }
+.duel-minis-manager .dm-dot.warn { background: #d90; }
+.duel-minis-manager table { margin: 0; }
+.duel-minis-manager td.dm-uid { font-family: monospace; font-size: 0.85em; opacity: 0.8; }
+.duel-minis-manager td.dm-actions { white-space: nowrap; text-align: right; }
+.duel-minis-manager .dm-empty { opacity: 0.7; font-style: italic; }
+.duel-minis-assign .dm-uid { font-family: monospace; }
+.duel-minis-manager tr.dm-drop-hover { outline: 2px dashed var(--color-warm-2, #ff6400); }
+.duel-minis-assign .dm-drop { border: 2px dashed var(--color-border, #888); border-radius: 6px; padding: 0.75rem; text-align: center; margin-bottom: 0.5rem; }
+.duel-minis-assign .dm-drop.hover { border-color: var(--color-warm-2, #ff6400); }
+.duel-minis-assign .dm-choice { display: flex; align-items: center; gap: 0.75rem; margin: 0.4rem 0; padding: 0.4rem; border: 1px solid var(--color-border, #888); border-radius: 6px; }
+.duel-minis-assign .dm-choice img { border: none; flex: none; }
+.duel-minis-manager .dm-choice-note a { margin-left: 0.4rem; }

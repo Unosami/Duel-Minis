@@ -1,0 +1,31 @@
+{
+  "id": "duel-minis",
+  "title": "Duel Minis (NFC Miniatures)",
+  "description": "Tap a physical miniature with an NFC sticker on a USB NFC reader to bring its actor, item or macro into the game.",
+  "version": "1.3.0",
+  "compatibility": {
+    "minimum": "13",
+    "verified": "14.364"
+  },
+  "authors": [{ "name": "Willy D" }],
+  "esmodules": ["scripts/main.js"],
+  "styles": ["styles/duel-minis.css"],
+  "packs": [
+    {
+      "name": "mini-library-actors",
+      "label": "Duel Minis Library (Actors)",
+      "path": "packs/mini-library-actors",
+      "type": "Actor",
+      "system": "dnd5e",
+      "ownership": { "PLAYER": "NONE", "ASSISTANT": "OWNER" }
+    },
+    {
+      "name": "mini-library-items",
+      "label": "Duel Minis Library (Items)",
+      "path": "packs/mini-library-items",
+      "type": "Item",
+      "system": "dnd5e",
+      "ownership": { "PLAYER": "NONE", "ASSISTANT": "OWNER" }
+    }
+  ]
+}
