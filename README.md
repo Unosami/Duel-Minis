@@ -27,12 +27,20 @@ Note: when you copy over a newer version of the module later, **don't delete its
    - installs Python 3.12 if needed (if it does, run the script a second time);
    - installs the bridge;
    - sets the bridge to start when you log in;
-   - starts the bridge now, and prints this PC's name and IP.
+   - starts the bridge now.
 
    Running the script again restarts the bridge.
-3. Open Foundry in your browser and log in as GM. Go to **Configure Settings → Duel Minis → Bridge address** and enter `ws://<this PC's name>:8765`, for example `ws://DM-PC:8765`. If the name doesn't connect, use this PC's IP instead: `ws://192.168.x.y:8765`. This setting is saved per computer.
+3. On this PC, open Foundry in your browser and log in as GM. Duel Minis looks for the reader by itself. If it can't find it, you'll get a message. Then:
+   - go to **Configure Settings → Duel Minis → Manage minis** and click **Find my reader**;
+   - a small window opens; click **Connect**;
+   - it says **Connected!** This computer remembers the reader from then on.
 
-Why not `127.0.0.1`? Chrome and Edge block a page opened at a network address (e.g. `http://192.168.1.10:30000`) from connecting to `127.0.0.1`. They allow it to connect to another address on the same local network.
+   If your browser blocks the pop-up, allow pop-ups for your Foundry site and click **Find my reader** again.
+
+<details><summary>Why is "Find my reader" needed?</summary>
+
+When Foundry is opened at a network address (e.g. `http://192.168.1.10:30000`), Chrome and Edge won't let the page connect to `127.0.0.1`, so the module has to use this PC's network name or IP instead. The bridge serves a small page at `http://localhost:8766` that tells Foundry those addresses. Foundry tests each one and saves the first that works in the **Reader computer** setting. You can also type this PC's name (e.g. `DM-PC`) into that setting yourself.
+</details>
 
 If Windows Firewall asks about Python, allowing it on **Private networks** is fine. The bridge only reports which tag was tapped and writes stickers when Foundry asks it to.
 
@@ -51,9 +59,16 @@ The script installs pcscd/libccid, blacklists the kernel `pn533` driver, install
   - An Actor's token appears at the centre of your view, in the nearest free square.
   - An Item goes to every selected token's actor. If no token is selected, a dialog asks which character gets it.
   - A Macro runs.
+- **What a tap does** is up to you: **Configure Settings → Duel Minis → When a mini is tapped**. The choices are:
+  - **Bring it into the game** (the default; see the next two points);
+  - **Open its sheet** on the GM's screen;
+  - **Show its picture**;
+  - **Show its picture and description**. Characters and monsters show their **public biography**. Items show their **chat description**, or their full description if that's empty. Unidentified items show only their unidentified name and description. The GM-only biography is never shown.
+
+  Pictures pop up for the players as well, unless you turn off **Show pictures to players too**. You can give a single mini its own tap action in its assign/reassign dialog (**When tapped**). For example, NPC minis can show a portrait while monster minis place tokens.
 - **Already on the scene:** the default "smart" mode highlights a linked actor (such as a PC) instead of duplicating it, and adds another token for unlinked actors (monsters). You can change this in the module settings.
 - **Manage minis** (Configure Settings → Duel Minis) lists every tag, including minis that only carry data on their sticker (marked with a memory-card icon). Those appear once they've been tapped in this world. Each row has these buttons:
-  - ▶ use it now
+  - ▶ do what a tap does, now
   - ✎ **reassign** it (you can also drag an Actor, Item or Macro onto the row)
   - 🏷 **write** it to the sticker
   - 🗑 forget it
@@ -82,4 +97,5 @@ A world actor and its own library copy (or an imported copy of it) count as the 
 | Restart the bridge | Windows: re-run `setup-windows.bat` · Linux: `systemctl --user restart duel-minis-bridge` |
 | Print what's tapped (stop the bridge first) | `python bridge/duel_minis_bridge.py --print` |
 | Is the reader seen? (Linux) | `pcsc_scan` |
+| Foundry can't find the reader | Manage minis → **Find my reader**. If the window that opens can't load, the bridge isn't running on that computer. |
 | Test Foundry without the reader | F12 console: `game.modules.get("duel-minis").api.simulateTap("TEST01")` |

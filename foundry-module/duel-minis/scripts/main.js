@@ -14,6 +14,15 @@ const TAG_TEXT_MAX = 130; // bytes; keeps the NDEF message within a 144-byte NTA
 const SUPPORTED = ["Actor", "Item", "Macro"];
 const LIBRARY = { Actor: `${MODULE_ID}.mini-library-actors`, Item: `${MODULE_ID}.mini-library-items` };
 const TYPE_ICONS = { Actor: "fa-solid fa-user", Item: "fa-solid fa-suitcase", Macro: "fa-solid fa-code" };
+const DEFAULT_PORT = 8765;
+const SOCKET = `module.${MODULE_ID}`;
+/** What tapping a mini can do. "use" is the classic behaviour: place / give / run. */
+const TAP_ACTIONS = {
+  use: { label: "Bring it into the game (place token, give item, run macro)", icon: "fa-solid fa-play" },
+  sheet: { label: "Open its sheet (on my screen)", icon: "fa-solid fa-book-open" },
+  image: { label: "Show its picture", icon: "fa-solid fa-image" },
+  card: { label: "Show its picture and description", icon: "fa-solid fa-id-card" }
+};
 const { DialogV2, ApplicationV2 } = foundry.applications.api;
 const TextEditorImpl = () => foundry.applications.ux.TextEditor.implementation;
 
@@ -30,18 +39,29 @@ function registerSettings() {
     onChange: () => BindingsManager.instance?.render()
   });
   game.settings.register(MODULE_ID, "bridgeUrl", {
-    name: "Bridge address",
-    hint: "Address of the NFC bridge on THIS computer. If Foundry is open at localhost, keep ws://127.0.0.1:8765. "
-      + "If you open Foundry from another computer's address (e.g. http://192.168.1.10:30000), use this computer's "
-      + "name or network IP instead, e.g. ws://DM-PC:8765 — browsers block http pages from reaching 127.0.0.1.",
-    scope: "client", config: true, type: String, default: "ws://127.0.0.1:8765",
+    name: "Reader computer (usually leave blank)",
+    hint: "Leave blank and Duel Minis finds the reader by itself. If it can't, click \"Find my reader\" in Manage minis. "
+      + "Only type something here if asked to: the name the reader computer's setup window showed, e.g. DM-PC.",
+    scope: "client", config: true, type: String, default: "",
     onChange: () => Bridge.reconnect()
   });
+  game.settings.register(MODULE_ID, "everConnected", { scope: "client", config: false, type: Boolean, default: false });
   game.settings.register(MODULE_ID, "enabled", {
     name: "Listen for NFC taps on this client",
     hint: "Only GM clients listen. Turn off on GM computers that don't have the reader plugged in.",
     scope: "client", config: true, type: Boolean, default: true,
     onChange: () => Bridge.reconnect()
+  });
+  game.settings.register(MODULE_ID, "tapAction", {
+    name: "When a mini is tapped",
+    hint: "What tapping a mini does. You can choose differently for a single mini when you assign or reassign it (Manage minis).",
+    scope: "world", config: true, type: String, default: "use",
+    choices: Object.fromEntries(Object.entries(TAP_ACTIONS).map(([k, v]) => [k, v.label]))
+  });
+  game.settings.register(MODULE_ID, "shareWithPlayers", {
+    name: "Show pictures to players too",
+    hint: "When a tap shows a picture (and description), it pops up for everyone. Turn off to see it only yourself.",
+    scope: "world", config: true, type: Boolean, default: true
   });
   game.settings.register(MODULE_ID, "targetScene", {
     name: "Place tokens on",
@@ -95,10 +115,73 @@ const Bindings = {
 /*  Bridge connection                           */
 /* -------------------------------------------- */
 
+/** Turn whatever the GM typed ("DM-PC", "192.168.1.5", "ws://DM-PC:8765") into a ws:// address. */
+function normalizeBridgeUrl(value) {
+  let v = String(value ?? "").trim();
+  if (!v) return null;
+  if (/^wss?:\/\//i.test(v)) return v;
+  v = v.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+  return /:\d+$/.test(v) ? `ws://${v}` : `ws://${v}:${DEFAULT_PORT}`;
+}
+
+/** Addresses to try, in order: what's configured, then the usual places the bridge lives. */
+function bridgeCandidates() {
+  const configured = normalizeBridgeUrl(game.settings.get(MODULE_ID, "bridgeUrl"));
+  const port = configured ? (new URL(configured).port || DEFAULT_PORT) : DEFAULT_PORT;
+  const urls = [configured, `ws://127.0.0.1:${port}`, `ws://localhost:${port}`];
+  if (!["localhost", "127.0.0.1", "[::1]", ""].includes(location.hostname)) urls.push(`ws://${location.hostname}:${port}`);
+  return [...new Set(urls.filter(Boolean))];
+}
+
+/** Can a bridge be reached at this address? Resolves true once it says hello. */
+function probeBridge(url, timeoutMs = 4000) {
+  return new Promise(resolve => {
+    let ws;
+    try { ws = new WebSocket(url); } catch { return resolve(false); }
+    const finish = ok => { clearTimeout(timer); try { ws.close(); } catch {} resolve(ok); };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    ws.addEventListener("message", ev => {
+      try { if (JSON.parse(ev.data)?.type === "status") finish(true); } catch {}
+    });
+    ws.addEventListener("error", () => finish(false));
+    ws.addEventListener("close", () => finish(false));
+  });
+}
+
+/* "Find my reader": open the bridge's pairing page on this computer; it sends back the addresses it can be reached at. */
+function pairPageUrl() {
+  const configured = normalizeBridgeUrl(game.settings.get(MODULE_ID, "bridgeUrl"));
+  const port = Number(configured ? (new URL(configured).port || DEFAULT_PORT) : DEFAULT_PORT) + 1;
+  return `http://localhost:${port}/?from=${encodeURIComponent(location.origin)}`;
+}
+
+function findReader() {
+  const win = window.open(pairPageUrl(), "duel-minis-pair", "width=480,height=380");
+  if (!win) return notify("warn", "your browser blocked the pop-up window. Allow pop-ups for this site and try again.");
+  notify("info", "click Connect in the window that opened. If it says it can't connect, the bridge isn't running on this computer.");
+}
+
+async function onPairMessage(event) {
+  if (event.data?.type !== "duel-minis-pair" || !game.user.isGM) return;
+  let host;
+  try { host = new URL(event.origin).hostname; } catch { return; }
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(host)) return; // the pairing page is only ever served locally
+  const addresses = (Array.isArray(event.data.addresses) ? event.data.addresses : [])
+    .filter(a => typeof a === "string" && /^wss?:\/\//i.test(a)).slice(0, 12);
+  const results = await Promise.all(addresses.map(a => probeBridge(a)));
+  const url = addresses[results.indexOf(true)] ?? null;
+  event.source?.postMessage({ type: "duel-minis-paired", ok: !!url, url }, event.origin);
+  if (!url) return notify("error", "found the bridge, but this Foundry page can't connect to it. See the Troubleshooting section of the README.");
+  await game.settings.set(MODULE_ID, "bridgeUrl", url.replace(new RegExp(`^ws://|:${DEFAULT_PORT}$`, "g"), ""));
+  notify("info", "reader found. This computer will connect to it automatically from now on.");
+}
+
 const Bridge = {
   socket: null,
   connected: false,
   reader: null,
+  url: null,
+  attempt: 0,
   retryMs: 1000,
   timer: null,
   warnedOffline: false,
@@ -111,17 +194,20 @@ const Bridge = {
   connect() {
     clearTimeout(this.timer);
     if (!this.shouldConnect()) return;
-    const url = game.settings.get(MODULE_ID, "bridgeUrl");
+    const candidates = bridgeCandidates();
+    const url = candidates[this.attempt % candidates.length];
     let ws;
     try { ws = new WebSocket(url); }
-    catch (err) { console.error(`${MODULE_ID} | Bad bridge URL ${url}`, err); return; }
+    catch (err) { console.warn(`${MODULE_ID} | Bad bridge address ${url}`, err); return this.retry(candidates, false); }
     this.socket = ws;
 
     ws.addEventListener("open", () => {
       this.connected = true;
+      this.url = url;
       this.retryMs = 1000;
       this.warnedOffline = false;
       console.log(`${MODULE_ID} | Connected to NFC bridge at ${url}`);
+      if (!game.settings.get(MODULE_ID, "everConnected")) game.settings.set(MODULE_ID, "everConnected", true);
       BindingsManager.instance?.render();
     });
     ws.addEventListener("message", ev => {
@@ -145,16 +231,25 @@ const Bridge = {
       this.socket = null;
       BindingsManager.instance?.render();
       if (wasConnected) notify("warn", "lost connection to the NFC bridge. Retrying…");
-      else if (!this.warnedOffline) {
-        this.warnedOffline = true;
-        console.warn(`${MODULE_ID} | NFC bridge not reachable at ${url}. Is the bridge running on this computer? `
-          + "If Foundry is open at a network address (not localhost), set the bridge address to this computer's name or IP. Retrying in the background.");
-      }
-      if (this.shouldConnect()) {
-        this.timer = setTimeout(() => this.connect(), this.retryMs);
-        this.retryMs = Math.min(this.retryMs * 2, 15000);
-      }
+      this.retry(candidates, wasConnected);
     });
+  },
+
+  /** Try the next address straight away; after a full round of failures, wait (longer each time). */
+  retry(candidates, wasConnected) {
+    if (!this.shouldConnect()) return;
+    if (wasConnected) return this.timer = setTimeout(() => this.connect(), this.retryMs); // same address first
+    this.attempt = (this.attempt + 1) % candidates.length;
+    if (this.attempt !== 0) return this.timer = setTimeout(() => this.connect(), 50);
+    if (!this.warnedOffline) {
+      this.warnedOffline = true;
+      console.warn(`${MODULE_ID} | NFC bridge not found (tried ${candidates.join(", ")}). Retrying in the background.`);
+      if (!game.settings.get(MODULE_ID, "everConnected")) notify("warn", "can't find the NFC reader on this computer yet. "
+        + "Open Configure Settings → Duel Minis → Manage minis and click \"Find my reader\". "
+        + "(No reader on this computer? Turn off \"Listen for NFC taps\" in the module settings.)");
+    }
+    this.timer = setTimeout(() => this.connect(), this.retryMs);
+    this.retryMs = Math.min(this.retryMs * 2, 15000);
   },
 
   reconnect() {
@@ -163,6 +258,7 @@ const Bridge = {
     this.socket = null;
     this.connected = false;
     this.reader = null;
+    this.attempt = 0;
     old?.close();
     this.retryMs = 1000;
     this.connect();
@@ -193,7 +289,7 @@ async function onTag(uid, text) {
   busy = true;
   try {
     const doc = await resolveTag(uid, text);
-    if (doc) await useDocument(doc);
+    if (doc) await tapDocument(doc, Bindings.get(uid)?.action);
   } catch (err) {
     console.error(`${MODULE_ID} |`, err);
     notify("error", err.message);
@@ -302,6 +398,21 @@ async function resolveTag(uid, text) {
   return doc;
 }
 
+/** What tapping this mini does: its own choice, or the world default. */
+function tapActionFor(action) {
+  return TAP_ACTIONS[action] ? action : game.settings.get(MODULE_ID, "tapAction");
+}
+
+/** Do whatever a tap on this mini is set to do. */
+async function tapDocument(doc, action) {
+  switch (tapActionFor(action)) {
+    case "sheet": return doc.sheet?.render(true);
+    case "image": return showMini(doc, { withText: false });
+    case "card": return showMini(doc, { withText: true });
+    default: return useDocument(doc);
+  }
+}
+
 /** Do the thing a tapped mini means: place an Actor, give an Item, run a Macro. */
 async function useDocument(doc) {
   switch (doc.documentName) {
@@ -323,11 +434,94 @@ async function worldCopy(doc) {
 }
 
 /* -------------------------------------------- */
+/*  Picture & description pop-up                */
+/* -------------------------------------------- */
+
+/** The text players may see: an actor's public biography, an item's chat description (or its unidentified one). */
+function publicDescription(doc) {
+  const s = doc.system ?? {};
+  if (doc.documentName === "Actor") return s.details?.biography?.public ?? ""; // never the GM-only biography
+  if (doc.documentName === "Item") {
+    if (s.identified === false) return s.unidentified?.description ?? "";
+    return s.description?.chat || s.description?.value || "";
+  }
+  return "";
+}
+
+function publicName(doc) {
+  if (doc.documentName === "Item" && doc.system?.identified === false) return doc.system.unidentified?.name || "Unidentified item";
+  return doc.name;
+}
+
+function publicImage(doc) {
+  const generic = [CONST.DEFAULT_TOKEN, "icons/svg/mystery-man.svg", "icons/svg/item-bag.svg"];
+  if (doc.documentName === "Actor" && (!doc.img || generic.includes(doc.img))) return doc.prototypeToken?.texture?.src || doc.img;
+  return doc.img;
+}
+
+/** Show a mini's picture (and description) on this screen, and to the players if that's switched on. */
+async function showMini(doc, { withText }) {
+  let html = "";
+  if (withText) {
+    const raw = publicDescription(doc);
+    if (raw) html = await TextEditorImpl().enrichHTML(raw, { secrets: false, relativeTo: doc, rollData: doc.getRollData?.() });
+  }
+  const data = { type: "show", uuid: doc.uuid, title: publicName(doc), img: publicImage(doc), html, withText };
+  MiniShowcase.show(data);
+  if (game.settings.get(MODULE_ID, "shareWithPlayers")) game.socket.emit(SOCKET, data);
+}
+
+class MiniShowcase extends ApplicationV2 {
+  static open = new Map(); // uuid → app, so tapping the same mini again doesn't stack windows
+
+  static DEFAULT_OPTIONS = {
+    classes: ["duel-minis-showcase"],
+    window: { icon: "fa-solid fa-chess-knight", resizable: true },
+    position: { width: 460, height: "auto" }
+  };
+
+  static show(data) {
+    const existing = MiniShowcase.open.get(data.uuid);
+    if (existing) {
+      existing.data = data;
+      existing.render({ force: true });
+      return existing.bringToFront?.();
+    }
+    new MiniShowcase(data).render({ force: true });
+  }
+
+  constructor(data, options = {}) {
+    super({ ...options, window: { title: data.title } });
+    this.data = data;
+    MiniShowcase.open.set(data.uuid, this);
+  }
+
+  get title() { return this.data?.title ?? "Duel Minis"; }
+
+  async _renderHTML() {
+    const { img, title, html, withText } = this.data;
+    const div = document.createElement("div");
+    div.innerHTML = `${img ? `<img class="dm-show-img" src="${esc(img)}" alt="${esc(title)}">` : ""}
+      ${withText ? `<h2>${esc(title)}</h2>${html ? `<div class="dm-show-text">${html}</div>` : ""}` : ""}`;
+    return div;
+  }
+
+  _replaceHTML(result, content) {
+    content.replaceChildren(result);
+  }
+
+  _onClose(options) {
+    super._onClose(options);
+    if (MiniShowcase.open.get(this.data.uuid) === this) MiniShowcase.open.delete(this.data.uuid);
+  }
+}
+
+/* -------------------------------------------- */
 /*  Assign dialog                               */
 /* -------------------------------------------- */
 
 /** Ask the GM what a tag should be: pick an actor, or drag in any Actor/Item/Macro. Returns {uuid,label} or null. */
-async function promptAssign(uid, { label = "", currentUuid = null, title = "New mini detected" } = {}) {
+async function promptAssign(uid, { label = "", currentUuid = null, action = "", title = "New mini detected" } = {}) {
   const actors = game.actors.filter(a => a.isOwner);
   const byType = Object.groupBy(actors, a => a.type);
   const typeOrder = Object.keys(byType).sort((a, b) => (a === "character" ? -1 : b === "character" ? 1 : a.localeCompare(b)));
@@ -350,7 +544,12 @@ async function promptAssign(uid, { label = "", currentUuid = null, title = "New 
       <div class="form-group"><label>Assign to</label>
         <div class="form-fields"><select name="uuid" autofocus>${options}</select></div></div>
       <div class="form-group"><label>Mini label</label>
-        <div class="form-fields"><input type="text" name="label" value="${esc(label)}" placeholder="optional, e.g. 'Red dragon mini'"></div></div>`,
+        <div class="form-fields"><input type="text" name="label" value="${esc(label)}" placeholder="optional, e.g. 'Red dragon mini'"></div></div>
+      <div class="form-group"><label>When tapped</label>
+        <div class="form-fields"><select name="action">
+          <option value="">Default: ${esc(TAP_ACTIONS[game.settings.get(MODULE_ID, "tapAction")]?.label)}</option>
+          ${Object.entries(TAP_ACTIONS).map(([k, v]) => `<option value="${k}" ${k === action ? "selected" : ""}>${esc(v.label)}</option>`).join("")}
+        </select></div></div>`,
     render: (event, dialog) => {
       const zone = dialog.element.querySelector(".dm-drop");
       const select = dialog.element.querySelector("select[name=uuid]");
@@ -370,7 +569,11 @@ async function promptAssign(uid, { label = "", currentUuid = null, title = "New 
     },
     ok: {
       label: "Assign", icon: "fa-solid fa-check",
-      callback: (event, button) => ({ uuid: button.form.elements.uuid.value, label: button.form.elements.label.value.trim() })
+      callback: (event, button) => ({
+        uuid: button.form.elements.uuid.value,
+        label: button.form.elements.label.value.trim(),
+        action: button.form.elements.action.value || null
+      })
     }
   });
   if (!result?.uuid) return null;
@@ -583,7 +786,8 @@ class BindingsManager extends ApplicationV2 {
       write: BindingsManager.#onWrite,
       flip: BindingsManager.#onFlip,
       remove: BindingsManager.#onRemove,
-      reconnect: () => Bridge.reconnect()
+      reconnect: () => Bridge.reconnect(),
+      findReader: () => findReader()
     }
   };
 
@@ -598,7 +802,7 @@ class BindingsManager extends ApplicationV2 {
       return {
         uid, label: b.label, name: doc?.name ?? (b.tag?.name ? `⚠ ${b.tag.name} (not in this world)` : "⚠ missing"),
         missing: !doc, img: doc?.img ?? "icons/svg/mystery-man.svg", type: doc?.documentName ?? "",
-        written: !!b.written, fromTag: source === "tag" && !worldDoc,
+        written: !!b.written, fromTag: source === "tag" && !worldDoc, action: TAP_ACTIONS[b.action] ? b.action : null,
         worldName: worldDoc?.name ?? "", choice: (worldDoc && b.choice) || null
       };
     }));
@@ -607,11 +811,12 @@ class BindingsManager extends ApplicationV2 {
   }
 
   async _renderHTML({ rows }) {
-    let dot = "", status;
-    const url = esc(game.settings.get(MODULE_ID, "bridgeUrl"));
-    if (!game.settings.get(MODULE_ID, "enabled")) status = "Listening is turned off for this client (module settings).";
-    else if (!Bridge.connected) status = `Bridge not connected (${url}). Is the bridge running on this computer? `
-      + "If you opened Foundry at a network address rather than localhost, set <i>Bridge address</i> in the module settings to this computer's name or IP.";
+    let dot = "", status, findBtn = false;
+    if (!game.settings.get(MODULE_ID, "enabled")) status = "Listening is turned off for this computer (module settings).";
+    else if (!Bridge.connected) {
+      findBtn = true;
+      status = "Can't find the NFC reader yet. On the computer the reader is plugged into, click <b>Find my reader</b>.";
+    }
     else if (!Bridge.reader) { dot = "warn"; status = "Bridge connected, but no NFC reader is plugged in."; }
     else { dot = "ok"; status = `Ready: ${esc(Bridge.reader)}. Tap a mini to use it; tap an unknown mini to assign it.`; }
 
@@ -624,10 +829,11 @@ class BindingsManager extends ApplicationV2 {
               <a data-action="flip" data-tooltip="Switch which one this mini uses"><i class="fa-solid fa-right-left"></i> switch</a></small>` : ""}</td>
           <td>${r.type ? `<i class="${TYPE_ICONS[r.type]}" data-tooltip="${r.type}"></i>` : ""}
               ${r.fromTag ? `<i class="fa-solid fa-sd-card" data-tooltip="Comes from the sticker (not assigned in this world)"></i>`
-                : r.written ? `<i class="fa-solid fa-tag" data-tooltip="Written to the tag: works in other worlds"></i>` : ""}</td>
+                : r.written ? `<i class="fa-solid fa-tag" data-tooltip="Written to the tag: works in other worlds"></i>` : ""}
+              ${r.action ? `<i class="${TAP_ACTIONS[r.action].icon}" data-tooltip="When tapped: ${esc(TAP_ACTIONS[r.action].label)}"></i>` : ""}</td>
           <td class="dm-uid">${esc(r.uid)}</td>
           <td class="dm-actions">
-            ${r.missing ? "" : `<a data-action="use" data-tooltip="Use now (place / give / run)"><i class="fa-solid fa-play"></i></a>`}
+            ${r.missing ? "" : `<a data-action="use" data-tooltip="Do what a tap does, now"><i class="fa-solid fa-play"></i></a>`}
             <a data-action="reassign" data-tooltip="Reassign (or drag an Actor, Item or Macro onto this row)"><i class="fa-solid fa-pen-to-square"></i></a>
             ${r.missing ? "" : `<a data-action="write" data-tooltip="Write to tag (use this mini in other worlds)"><i class="fa-solid fa-tag"></i></a>`}
             <a data-action="remove" data-tooltip="Forget this tag"><i class="fa-solid fa-trash"></i></a>
@@ -637,7 +843,8 @@ class BindingsManager extends ApplicationV2 {
     const div = document.createElement("div");
     div.innerHTML = `
       <div class="dm-status"><span class="dm-dot ${dot}"></span><span>${status}</span>
-        <button type="button" data-action="reconnect" style="margin-left:auto;flex:0 0 auto;width:auto"><i class="fa-solid fa-rotate"></i> Reconnect</button></div>
+        <span class="dm-buttons">${findBtn ? `<button type="button" data-action="findReader"><i class="fa-solid fa-magnifying-glass"></i> Find my reader</button>` : ""}
+        <button type="button" data-action="reconnect" data-tooltip="${esc(Bridge.url ?? "")}"><i class="fa-solid fa-rotate"></i> Reconnect</button></span></div>
       <p class="hint">Reassign a mini with <i class="fa-solid fa-pen-to-square"></i> or by dragging an Actor, Item or Macro onto its row.
         <i class="fa-solid fa-right-left"></i> switches between this world's assignment and what's written on the sticker.
         <i class="fa-solid fa-tag"></i> writes the mini's identity onto the sticker so it works in your other worlds.</p>
@@ -675,7 +882,7 @@ class BindingsManager extends ApplicationV2 {
     const b = Bindings.get(target.closest("tr").dataset.uid);
     if (!b) return;
     const { doc } = await effectiveDoc(b);
-    if (doc) await useDocument(doc);
+    if (doc) await tapDocument(doc, b.action);
   }
 
   static async #onFlip(event, target) {
@@ -689,7 +896,7 @@ class BindingsManager extends ApplicationV2 {
     const uid = target.closest("tr").dataset.uid;
     const b = Bindings.get(uid);
     const { doc } = await effectiveDoc(b);
-    const picked = await promptAssign(uid, { label: b?.label, currentUuid: b?.uuid ?? doc?.uuid, title: "Reassign mini" });
+    const picked = await promptAssign(uid, { label: b?.label, currentUuid: b?.uuid ?? doc?.uuid, action: b?.action, title: "Reassign mini" });
     if (!picked) return;
     const same = picked.uuid === b?.uuid;
     await Bindings.set(uid, { ...picked, written: same ? b.written : null, choice: explicitChoice(b, picked.uuid) });
@@ -723,8 +930,15 @@ Hooks.once("ready", () => {
     bindings: () => Bindings.all(),
     writeTag,
     saveToLibrary,
+    findReader,
+    /** Show a document's picture (and description) as a tap would. */
+    show: async (uuidOrDoc, withText = true) => showMini(typeof uuidOrDoc === "string" ? await fromUuid(uuidOrDoc) : uuidOrDoc, { withText }),
     reconnect: () => Bridge.reconnect(),
     get status() { return { connected: Bridge.connected, reader: Bridge.reader }; }
   };
+  game.socket.on(SOCKET, data => {
+    if (data?.type === "show") MiniShowcase.show(data);
+  });
+  window.addEventListener("message", onPairMessage);
   Bridge.connect();
 });

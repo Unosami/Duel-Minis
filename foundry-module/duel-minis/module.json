@@ -2,7 +2,7 @@
   "id": "duel-minis",
   "title": "Duel Minis (NFC Miniatures)",
   "description": "Tap a physical miniature with an NFC sticker on a USB NFC reader to bring its actor, item or macro into the game.",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "compatibility": {
     "minimum": "13",
     "verified": "14.364"
@@ -13,6 +13,7 @@
   "download": "https://github.com/Unosami/Duel-Minis/releases/latest/download/duel-minis.zip",
   "esmodules": ["scripts/main.js"],
   "styles": ["styles/duel-minis.css"],
+  "socket": true,
   "packs": [
     {
       "name": "mini-library-actors",

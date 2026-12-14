@@ -14,3 +14,9 @@
 .duel-minis-assign .dm-choice { display: flex; align-items: center; gap: 0.75rem; margin: 0.4rem 0; padding: 0.4rem; border: 1px solid var(--color-border, #888); border-radius: 6px; }
 .duel-minis-assign .dm-choice img { border: none; flex: none; }
 .duel-minis-manager .dm-choice-note a { margin-left: 0.4rem; }
+.duel-minis-manager .dm-buttons { margin-left: auto; display: flex; gap: 0.3rem; flex: none; }
+.duel-minis-manager .dm-buttons button { width: auto; white-space: nowrap; }
+.duel-minis-showcase .window-content { gap: 0.5rem; overflow-y: auto; max-height: 85vh; }
+.duel-minis-showcase .dm-show-img { display: block; max-width: 100%; max-height: 60vh; margin: 0 auto; object-fit: contain; border: none; }
+.duel-minis-showcase h2 { margin: 0.25rem 0 0; text-align: center; border: none; }
+.duel-minis-showcase .dm-show-text { line-height: 1.4; }

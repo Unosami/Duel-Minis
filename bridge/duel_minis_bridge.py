@@ -12,16 +12,23 @@ Messages accepted from Foundry:
   {"type": "write", "id": "...", "uid": "<only write to this tag>" | null, "text": "<text to store>" | null (erase)}
     The write happens as soon as a matching tag is on the reader (waits up to `timeout` seconds, default 20).
 
+Pairing page: http://localhost:<port+1>/ (this computer only). Foundry's "Find my reader" button opens it; the page
+hands Foundry the addresses this bridge can be reached at, so nobody has to type one in.
+
 Run with --print to just print what's tapped (no WebSocket server).
 """
 import argparse
 import asyncio
+import html
 import json
 import logging
 import queue
+import socket
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import websockets
 from smartcard.System import readers as list_readers
@@ -258,6 +265,106 @@ class TagReader(threading.Thread):
 
 
 # ---------------------------------------------------------------------------
+# Pairing page (so the GM never has to type the bridge's address)
+# ---------------------------------------------------------------------------
+
+def bridge_addresses(host, port):
+    """ws:// addresses a browser on this computer could use to reach the bridge, best first."""
+    if host not in ("0.0.0.0", "", "::"):
+        return [f"ws://{host}:{port}"]
+    names = [socket.gethostname()]
+    ips = []
+    try:  # the address used for outgoing traffic (no packet is actually sent)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            ips.append(s.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        ips += [ai[4][0] for ai in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+    except OSError:
+        pass
+    ips = [ip for ip in dict.fromkeys(ips) if not ip.startswith(("127.", "169.254."))]
+    return [f"ws://{h}:{port}" for h in names + ips] + [f"ws://127.0.0.1:{port}"]
+
+
+PAIR_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Duel Minis: connect the reader</title>
+<style>
+ body { font-family: system-ui, sans-serif; background: #222; color: #eee; margin: 0; padding: 1.5rem; text-align: center; }
+ h1 { font-size: 1.3rem; } .from { opacity: .75; word-break: break-all; }
+ button { font-size: 1.2rem; padding: .6rem 2rem; border-radius: 8px; border: none; background: #3a3; color: #fff; cursor: pointer; }
+ .ok { color: #6d6; font-size: 1.2rem; } .bad { color: #f88; } code { font-size: 1.3rem; background: #333; padding: .2rem .5rem; border-radius: 4px; }
+</style></head><body>
+<h1>Duel Minis NFC reader</h1>
+<div id="main"></div>
+<script>
+const addresses = __ADDRESSES__;
+const from = __FROM__;
+const main = document.getElementById("main");
+const manual = `<p>Type this into Foundry instead:<br><b>Configure Settings &rarr; Duel Minis &rarr; Reader computer</b></p>
+  <p><code>__NAME__</code></p>`;
+let done = false;
+if (!window.opener || !from) {
+  main.innerHTML = `<p>Open this page with the <b>Find my reader</b> button in Foundry (Manage minis).</p>` + manual;
+} else {
+  main.innerHTML = `<p>Connect Foundry at<br><span class="from"></span><br>to the NFC reader on this computer?</p>
+    <button id="go">Connect</button>`;
+  main.querySelector(".from").textContent = from;
+  document.getElementById("go").onclick = () => {
+    main.innerHTML = "<p>Connecting&hellip;</p>";
+    window.opener.postMessage({ type: "duel-minis-pair", addresses }, from);
+    setTimeout(() => { if (!done) main.innerHTML = `<p class="bad">Foundry didn't answer.</p>` + manual; }, 10000);
+  };
+}
+window.addEventListener("message", ev => {
+  if (ev.origin !== from || ev.data?.type !== "duel-minis-paired") return;
+  done = true;
+  if (ev.data.ok) {
+    main.innerHTML = `<p class="ok">&#10004; Connected! You can close this window.</p>`;
+    setTimeout(() => window.close(), 2000);
+  } else main.innerHTML = `<p class="bad">Foundry couldn't reach the reader from that page.</p>` + manual;
+});
+</script></body></html>"""
+
+
+def start_pair_server(port, addresses):
+    """Serve the pairing page on localhost only (it's opened in a browser on this computer)."""
+    def js(value):
+        return json.dumps(value).replace("</", "<\\/")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urlparse(self.path)
+            if url.path not in ("/", "/pair"):
+                self.send_error(404)
+                return
+            origin = parse_qs(url.query).get("from", [""])[0]
+            if not origin.startswith(("http://", "https://")):
+                origin = ""
+            name = addresses[0].removeprefix("ws://").removesuffix(f":{port - 1}") if addresses else "?"
+            body = (PAIR_PAGE.replace("__ADDRESSES__", js(addresses)).replace("__FROM__", js(origin))
+                    .replace("__NAME__", html.escape(name))).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            log.debug("pair page: " + fmt, *args)
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        log.warning("Pairing page unavailable (port %d: %s). Type the address into Foundry instead.", port, e)
+        return
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("Pairing page on http://localhost:%d/  (addresses offered: %s)", port, ", ".join(addresses))
+
+
+# ---------------------------------------------------------------------------
 # WebSocket server
 # ---------------------------------------------------------------------------
 
@@ -298,6 +405,7 @@ async def serve(host, port, reader_hint):
 
     async with websockets.serve(handler, host, port):
         log.info("Listening on ws://%s:%d", host, port)
+        start_pair_server(port + 1, bridge_addresses(host, port))
         tag_reader.start()
         await asyncio.Future()  # run forever
 

@@ -58,8 +58,10 @@ $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" }).IPAddress -join ", "
 Write-Host ""
 Write-Host "Done!" -ForegroundColor Green
-Write-Host "In Foundry (logged in as GM on THIS computer): Configure Settings > Duel Minis > Bridge address:"
-Write-Host "    ws://$($name):$Port" -ForegroundColor Cyan
-Write-Host "    (or, if that doesn't connect, this PC's IP: $ips  e.g. ws://<ip>:$Port)"
+Write-Host "Next: open Foundry in the browser on THIS computer and log in as GM."
+Write-Host "Duel Minis usually finds the reader by itself. If it doesn't, go to"
+Write-Host "    Configure Settings > Duel Minis > Manage minis > Find my reader" -ForegroundColor Cyan
+Write-Host "and click Connect in the small window that opens."
+Write-Host "(If even that fails, type this computer's name into the 'Reader computer' setting: $name   IP: $ips)"
 Write-Host "If Windows Firewall asks about Python, 'Private networks' is fine."
 Write-Host "Bridge log: $logFile"
