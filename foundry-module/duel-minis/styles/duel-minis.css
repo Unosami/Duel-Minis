@@ -18,5 +18,22 @@
 .duel-minis-manager .dm-buttons button { width: auto; white-space: nowrap; }
 .duel-minis-showcase .window-content { gap: 0.5rem; overflow-y: auto; max-height: 85vh; }
 .duel-minis-showcase .dm-show-img { display: block; max-width: 100%; max-height: 60vh; margin: 0 auto; object-fit: contain; border: none; }
-.duel-minis-showcase h2 { margin: 0.25rem 0 0; text-align: center; border: none; }
+.duel-minis-showcase h2 { margin: 0 0 0.25rem; text-align: center; border: none; }
 .duel-minis-showcase .dm-show-text { line-height: 1.4; }
+.duel-minis-showcase .dm-show-text section + section { margin-top: 0.6rem; }
+.duel-minis-showcase .dm-show-text h3 { margin: 0 0 0.2rem; font-size: 1.05em; border-bottom: 1px solid var(--color-border, #888); }
+.duel-minis-showcase .dm-traits { display: grid; grid-template-columns: max-content 1fr; gap: 0.1rem 0.75rem; margin: 0; }
+.duel-minis-showcase .dm-traits dt { font-weight: bold; }
+.duel-minis-showcase .dm-traits dd { margin: 0; }
+.duel-minis-assign [hidden] { display: none !important; }
+.duel-minis-assign .dm-picker label.checkbox { display: flex; align-items: center; gap: 0.4rem; margin: 0.15rem 0; }
+.duel-minis-assign .dm-cat-row { display: flex; align-items: center; gap: 0.5rem; }
+.duel-minis-assign .dm-count { font-size: 0.85em; opacity: 0.7; }
+.duel-minis-assign .dm-expand { margin-left: auto; padding: 0 0.3rem; }
+.duel-minis-assign .dm-expand i { transition: transform 0.15s; }
+.duel-minis-assign .dm-cat.open .dm-expand i { transform: rotate(180deg); }
+.duel-minis-assign .dm-fields { display: grid; grid-template-columns: 1fr 1fr; margin: 0 0 0.3rem 1.6rem; }
+.duel-minis-describe-menu .form-footer { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
+.duel-minis-showcase .dm-show-top { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-start; }
+.duel-minis-showcase .dm-show-top .dm-show-img { flex: 1 1 260px; max-width: 55%; min-width: 200px; margin: 0; }
+.duel-minis-showcase .dm-show-side { flex: 1 1 220px; min-width: 0; max-height: 60vh; overflow-y: auto; }

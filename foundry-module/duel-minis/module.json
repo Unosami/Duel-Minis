@@ -2,7 +2,7 @@
   "id": "duel-minis",
   "title": "Duel Minis (NFC Miniatures)",
   "description": "Tap a physical miniature with an NFC sticker on a USB NFC reader to bring its actor, item or macro into the game.",
-  "version": "1.4.0",
+  "version": "1.6.2",
   "compatibility": {
     "minimum": "13",
     "verified": "14.364"

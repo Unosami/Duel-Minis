@@ -15,6 +15,33 @@ const SUPPORTED = ["Actor", "Item", "Macro"];
 const LIBRARY = { Actor: `${MODULE_ID}.mini-library-actors`, Item: `${MODULE_ID}.mini-library-items` };
 const TYPE_ICONS = { Actor: "fa-solid fa-user", Item: "fa-solid fa-suitcase", Macro: "fa-solid fa-code" };
 const DEFAULT_PORT = 8765;
+/** What a "picture and description" tap can show about a character, by category. `def`: on by default. */
+const DESCRIBE = {
+  bio: { label: "Public biography", def: true, fields: { bio: "Public biography" } },
+  appearance: { label: "Appearance", def: true, fields: { appearance: "Appearance" } },
+  looks: {
+    label: "Characteristics", def: true, fields: {
+      size: "Size", species: "Species / creature type", gender: "Gender", age: "Age", height: "Height",
+      weight: "Weight", eyes: "Eyes", hair: "Hair", skin: "Skin"
+    }
+  },
+  personality: {
+    label: "Personality", def: false, fields: {
+      trait: "Personality traits", ideal: "Ideals", bond: "Bonds", flaw: "Flaws", alignment: "Alignment", faith: "Faith"
+    }
+  },
+  secret: {
+    label: "GM-only biography (NPC Details box; secret blocks in a character's Biography: spoilers!)", def: false,
+    fields: { secret: "GM-only biography" }
+  }
+};
+const ALL_FIELDS = Object.values(DESCRIBE).flatMap(c => Object.keys(c.fields));
+/** Which description an Item shows. */
+const ITEM_TEXT = {
+  chat: "Chat description (if empty: the unidentified description for unidentified items, otherwise the full one)",
+  full: "Full description",
+  unidentified: "Unidentified description"
+};
 const SOCKET = `module.${MODULE_ID}`;
 /** What tapping a mini can do. "use" is the classic behaviour: place / give / run. */
 const TAP_ACTIONS = {
@@ -38,19 +65,10 @@ function registerSettings() {
     scope: "world", config: false, type: Object, default: {},
     onChange: () => BindingsManager.instance?.render()
   });
-  game.settings.register(MODULE_ID, "bridgeUrl", {
-    name: "Reader computer (usually leave blank)",
-    hint: "Leave blank and Duel Minis finds the reader by itself. If it can't, click \"Find my reader\" in Manage minis. "
-      + "Only type something here if asked to: the name the reader computer's setup window showed, e.g. DM-PC.",
-    scope: "client", config: true, type: String, default: "",
-    onChange: () => Bridge.reconnect()
-  });
-  game.settings.register(MODULE_ID, "everConnected", { scope: "client", config: false, type: Boolean, default: false });
-  game.settings.register(MODULE_ID, "enabled", {
-    name: "Listen for NFC taps on this client",
-    hint: "Only GM clients listen. Turn off on GM computers that don't have the reader plugged in.",
-    scope: "client", config: true, type: Boolean, default: true,
-    onChange: () => Bridge.reconnect()
+  game.settings.registerMenu(MODULE_ID, "manager", {
+    name: "NFC minis", label: "Manage minis", icon: "fa-solid fa-chess-knight",
+    hint: "See which NFC tags are assigned to what, reassign them, and write them for use in other worlds.",
+    type: BindingsManager, restricted: true
   });
   game.settings.register(MODULE_ID, "tapAction", {
     name: "When a mini is tapped",
@@ -62,6 +80,15 @@ function registerSettings() {
     name: "Show pictures to players too",
     hint: "When a tap shows a picture (and description), it pops up for everyone. Turn off to see it only yourself.",
     scope: "world", config: true, type: Boolean, default: true
+  });
+  game.settings.register(MODULE_ID, "description", {
+    scope: "world", config: false, type: Object,
+    default: { fields: Object.values(DESCRIBE).filter(c => c.def).flatMap(c => Object.keys(c.fields)), itemText: "chat" }
+  });
+  game.settings.registerMenu(MODULE_ID, "descriptionMenu", {
+    name: "Picture and description", label: "Choose what's shown", icon: "fa-solid fa-id-card",
+    hint: "What a \"picture and description\" tap shows about characters, monsters and items. Each mini can choose differently in its assign/reassign dialog.",
+    type: DescriptionSettings, restricted: true
   });
   game.settings.register(MODULE_ID, "targetScene", {
     name: "Place tokens on",
@@ -84,10 +111,19 @@ function registerSettings() {
     hint: "Hidden tokens are only visible to the GM until revealed.",
     scope: "world", config: true, type: Boolean, default: false
   });
-  game.settings.registerMenu(MODULE_ID, "manager", {
-    name: "NFC minis", label: "Manage minis", icon: "fa-solid fa-chess-knight",
-    hint: "See which NFC tags are assigned to what, reassign them, and write them for use in other worlds.",
-    type: BindingsManager, restricted: true
+  game.settings.register(MODULE_ID, "bridgeUrl", {
+    name: "Reader computer (usually leave blank)",
+    hint: "Leave blank and Duel Minis finds the reader by itself. If it can't, click \"Find my reader\" in Manage minis. "
+      + "Only type something here if asked to: the name the reader computer's setup window showed, e.g. DM-PC.",
+    scope: "client", config: true, type: String, default: "",
+    onChange: () => Bridge.reconnect()
+  });
+  game.settings.register(MODULE_ID, "everConnected", { scope: "client", config: false, type: Boolean, default: false });
+  game.settings.register(MODULE_ID, "enabled", {
+    name: "Listen for NFC taps on this client",
+    hint: "Only GM clients listen. Turn off on GM computers that don't have the reader plugged in.",
+    scope: "client", config: true, type: Boolean, default: true,
+    onChange: () => Bridge.reconnect()
   });
 }
 
@@ -289,7 +325,7 @@ async function onTag(uid, text) {
   busy = true;
   try {
     const doc = await resolveTag(uid, text);
-    if (doc) await tapDocument(doc, Bindings.get(uid)?.action);
+    if (doc) await tapDocument(doc, Bindings.get(uid));
   } catch (err) {
     console.error(`${MODULE_ID} |`, err);
     notify("error", err.message);
@@ -403,12 +439,12 @@ function tapActionFor(action) {
   return TAP_ACTIONS[action] ? action : game.settings.get(MODULE_ID, "tapAction");
 }
 
-/** Do whatever a tap on this mini is set to do. */
-async function tapDocument(doc, action) {
-  switch (tapActionFor(action)) {
+/** Do whatever a tap on this mini is set to do. `binding` carries the mini's own choices (may be null). */
+async function tapDocument(doc, binding) {
+  switch (tapActionFor(binding?.action)) {
     case "sheet": return doc.sheet?.render(true);
     case "image": return showMini(doc, { withText: false });
-    case "card": return showMini(doc, { withText: true });
+    case "card": return showMini(doc, { withText: true, binding });
     default: return useDocument(doc);
   }
 }
@@ -437,20 +473,89 @@ async function worldCopy(doc) {
 /*  Picture & description pop-up                */
 /* -------------------------------------------- */
 
-/** The text players may see: an actor's public biography, an item's chat description (or its unidentified one). */
-function publicDescription(doc) {
-  const s = doc.system ?? {};
-  if (doc.documentName === "Actor") return s.details?.biography?.public ?? ""; // never the GM-only biography
-  if (doc.documentName === "Item") {
-    if (s.identified === false) return s.unidentified?.description ?? "";
-    return s.description?.chat || s.description?.value || "";
-  }
-  return "";
+/** World default for which character fields are described. */
+function defaultFields() {
+  const f = game.settings.get(MODULE_ID, "description")?.fields;
+  return Array.isArray(f) ? f.filter(k => ALL_FIELDS.includes(k)) : [];
 }
 
-function publicName(doc) {
-  if (doc.documentName === "Item" && doc.system?.identified === false) return doc.system.unidentified?.name || "Unidentified item";
-  return doc.name;
+/** The fields a mini describes: its own choice (older versions stored whole categories), else the world default. */
+function fieldsFor(binding) {
+  if (Array.isArray(binding?.fields)) return binding.fields;
+  if (Array.isArray(binding?.sections)) return binding.sections.flatMap(c => Object.keys(DESCRIBE[c]?.fields ?? {}));
+  return defaultFields();
+}
+
+/** Which description source an item uses: the mini's own choice, else the world default. */
+function itemTextFor(binding) {
+  if (ITEM_TEXT[binding?.itemText]) return binding.itemText;
+  const def = game.settings.get(MODULE_ID, "description")?.itemText;
+  return ITEM_TEXT[def] ? def : "chat";
+}
+
+/** Plain text (newlines) or HTML → HTML. */
+function asHtml(v) {
+  if (v == null) return "";
+  if (typeof v !== "string") v = v.name ?? v.label ?? String(v);
+  v = v.trim();
+  return /<[a-z][\s\S]*>/i.test(v) ? v : esc(v).replace(/\n/g, "<br>");
+}
+
+const i18nLabel = v => (typeof v === "string" ? game.i18n.localize(v) : v?.label ? game.i18n.localize(v.label) : "");
+
+/** Visible characteristics of an actor as [label, value] pairs (dnd5e fields; anything missing is skipped). */
+function actorCharacteristics(actor, fields) {
+  const s = actor.system ?? {}, d = s.details ?? {}, C = CONFIG.DND5E ?? {};
+  const species = d.race?.name ?? (typeof d.race === "string" ? actor.items.get(d.race)?.name ?? d.race : "");
+  const type = d.type?.value ? [i18nLabel(C.creatureTypes?.[d.type.value]), d.type.subtype].filter(Boolean).join(" ")
+    || d.type.custom : "";
+  return [
+    ["size", "Size", i18nLabel(C.actorSizes?.[s.traits?.size])],
+    ["species", actor.type === "character" ? "Species" : "Type", actor.type === "character" ? species : type || species],
+    ["gender", "Gender", d.gender], ["age", "Age", d.age], ["height", "Height", d.height], ["weight", "Weight", d.weight],
+    ["eyes", "Eyes", d.eyes], ["hair", "Hair", d.hair], ["skin", "Skin", d.skin]
+  ].filter(([k, , v]) => fields.has(k) && v && String(v).trim());
+}
+
+/** The description sections to show for a document, as [{heading, html, side}] (raw, not yet enriched). `side`: goes beside the picture. */
+function descriptionParts(doc, binding) {
+  const s = doc.system ?? {};
+  if (doc.documentName === "Item") {
+    const source = itemTextFor(binding);
+    const html = source === "full" ? s.description?.value
+      : source === "unidentified" ? s.unidentified?.description
+      : s.description?.chat || (s.identified === false ? s.unidentified?.description : s.description?.value);
+    return html ? [{ html }] : [];
+  }
+  if (doc.documentName !== "Actor") return [];
+  const d = s.details ?? {};
+  const fields = new Set(fieldsFor(binding));
+  const parts = [];
+  const rows = actorCharacteristics(doc, fields);
+  if (rows.length) parts.push({ side: true, heading: "Characteristics", html: `<dl class="dm-traits">${rows.map(([, k, v]) =>
+    `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` });
+  if (fields.has("appearance") && d.appearance) parts.push({ heading: "Appearance", html: asHtml(d.appearance) });
+  // dnd5e NPCs have a separate Public box. Characters have one Biography box, which players see minus its secret blocks
+  // (older characters may still have a public biography: that wins).
+  const bio = d.biography ?? {};
+  const charBio = doc.type === "character" && !bio.public;
+  const showSecret = fields.has("secret");
+  if ((fields.has("bio") || (charBio && showSecret)) && (charBio ? bio.value : bio.public)) {
+    parts.push({ heading: "Biography", html: charBio ? bio.value : bio.public, secrets: charBio && showSecret });
+  }
+  const align = i18nLabel(CONFIG.DND5E?.alignments?.[d.alignment]) || d.alignment;
+  for (const [key, v] of [["trait", d.trait], ["ideal", d.ideal], ["bond", d.bond], ["flaw", d.flaw], ["alignment", align], ["faith", d.faith]]) {
+    if (fields.has(key) && v && String(v).trim()) parts.push({ side: true, heading: DESCRIBE.personality.fields[key], html: asHtml(v) });
+  }
+  if (showSecret && !charBio && bio.value) parts.push({ heading: "GM-only biography", html: bio.value, secrets: true });
+  return parts;
+}
+
+/** Hide an unidentified item's real name unless the GM chose to show a description that gives it away. */
+function publicName(doc, binding) {
+  if (doc.documentName !== "Item" || doc.system?.identified !== false) return doc.name;
+  if (binding?.itemText === "full") return doc.name; // the GM chose to reveal it for this mini
+  return doc.system.unidentified?.name || "Unidentified item";
 }
 
 function publicImage(doc) {
@@ -459,14 +564,32 @@ function publicImage(doc) {
   return doc.img;
 }
 
-/** Show a mini's picture (and description) on this screen, and to the players if that's switched on. */
-async function showMini(doc, { withText }) {
-  let html = "";
-  if (withText) {
-    const raw = publicDescription(doc);
-    if (raw) html = await TextEditorImpl().enrichHTML(raw, { secrets: false, relativeTo: doc, rollData: doc.getRollData?.() });
+/** Turn a document's text into display HTML; if enriching fails, still show the text. */
+async function enrich(raw, doc, secrets = false) {
+  try {
+    let rollData;
+    try { rollData = doc.getRollData?.(); } catch { /* some sheets can't build roll data outside the world */ }
+    return await TextEditorImpl().enrichHTML(raw, { secrets, relativeTo: doc, rollData });
+  } catch (err) {
+    console.warn(`${MODULE_ID} | couldn't enrich the description of ${doc.name}`, err);
+    if (secrets) return raw;
+    const div = document.createElement("div"); // still never show secret blocks
+    div.innerHTML = raw;
+    div.querySelectorAll("section.secret").forEach(el => el.remove());
+    return div.innerHTML;
   }
-  const data = { type: "show", uuid: doc.uuid, title: publicName(doc), img: publicImage(doc), html, withText };
+}
+
+/** Show a mini's picture (and description) on this screen, and to the players if that's switched on. */
+async function showMini(doc, { withText, binding = null }) {
+  let html = "", side = "";
+  if (withText) {
+    const parts = await Promise.all(descriptionParts(doc, binding).map(async p => ({ ...p, html: await enrich(p.html, doc, !!p.secrets) })));
+    const join = list => list.map(p => `<section>${p.heading ? `<h3>${esc(p.heading)}</h3>` : ""}${p.html}</section>`).join("");
+    side = join(parts.filter(p => p.side));
+    html = join(parts.filter(p => !p.side));
+  }
+  const data = { type: "show", uuid: doc.uuid, title: publicName(doc, binding), img: publicImage(doc), html, side, withText };
   MiniShowcase.show(data);
   if (game.settings.get(MODULE_ID, "shareWithPlayers")) game.socket.emit(SOCKET, data);
 }
@@ -480,29 +603,42 @@ class MiniShowcase extends ApplicationV2 {
     position: { width: 460, height: "auto" }
   };
 
-  static show(data) {
-    const existing = MiniShowcase.open.get(data.uuid);
-    if (existing) {
-      existing.data = data;
-      existing.render({ force: true });
-      return existing.bringToFront?.();
+  static async show(data) {
+    let app = MiniShowcase.open.get(data.uuid);
+    if (app && !app.rendered) { MiniShowcase.open.delete(data.uuid); app = null; } // a window that never appeared
+    try {
+      if (app) {
+        app.data = data;
+        await app.render({ force: true, window: { title: data.title }, position: { width: MiniShowcase.width(data), height: "auto" } });
+        app.bringToFront?.();
+      } else {
+        app = new MiniShowcase(data);
+        await app.render({ force: true });
+        MiniShowcase.open.set(data.uuid, app);
+      }
+    } catch (err) {
+      MiniShowcase.open.delete(data.uuid);
+      console.error(`${MODULE_ID} | couldn't show ${data.title}`, err);
+      notify("error", `couldn't show ${data.title}: ${err.message}`);
     }
-    new MiniShowcase(data).render({ force: true });
   }
 
+  static width(data) { return data.side ? 700 : 460; }
+
   constructor(data, options = {}) {
-    super({ ...options, window: { title: data.title } });
+    super({ ...options, window: { title: data.title }, position: { width: MiniShowcase.width(data), height: "auto" } });
     this.data = data;
-    MiniShowcase.open.set(data.uuid, this);
   }
 
   get title() { return this.data?.title ?? "Duel Minis"; }
 
   async _renderHTML() {
-    const { img, title, html, withText } = this.data;
+    const { img, title, html, side, withText } = this.data;
     const div = document.createElement("div");
-    div.innerHTML = `${img ? `<img class="dm-show-img" src="${esc(img)}" alt="${esc(title)}">` : ""}
-      ${withText ? `<h2>${esc(title)}</h2>${html ? `<div class="dm-show-text">${html}</div>` : ""}` : ""}`;
+    const picture = img ? `<img class="dm-show-img" src="${esc(img)}" alt="${esc(title)}">` : "";
+    div.innerHTML = !withText ? picture : `<h2>${esc(title)}</h2>
+      ${side ? `<div class="dm-show-top">${picture}<div class="dm-show-text dm-show-side">${side}</div></div>` : picture}
+      ${html ? `<div class="dm-show-text">${html}</div>` : ""}`;
     return div;
   }
 
@@ -517,11 +653,109 @@ class MiniShowcase extends ApplicationV2 {
 }
 
 /* -------------------------------------------- */
+/*  Description field picker & settings menu    */
+/* -------------------------------------------- */
+
+/** Checkboxes for each category (on/off for all its fields) with its fields listed underneath. */
+function fieldPickerHTML(enabled) {
+  const on = new Set(enabled);
+  return `<div class="dm-picker">${Object.entries(DESCRIBE).map(([cat, c]) => {
+    const keys = Object.keys(c.fields);
+    if (keys.length === 1) return `<div class="dm-cat"><label class="checkbox">
+      <input type="checkbox" name="f.${keys[0]}" ${on.has(keys[0]) ? "checked" : ""}> ${esc(c.label)}</label></div>`;
+    return `<div class="dm-cat" data-cat="${cat}">
+      <div class="dm-cat-row"><label class="checkbox"><input type="checkbox" class="dm-cat-toggle"> ${esc(c.label)}</label>
+        <span class="dm-count"></span>
+        <a class="dm-expand" data-tooltip="Choose individual fields"><i class="fa-solid fa-chevron-down"></i></a></div>
+      <div class="dm-fields" hidden>${keys.map(k => `<label class="checkbox">
+        <input type="checkbox" name="f.${k}" ${on.has(k) ? "checked" : ""}> ${esc(c.fields[k])}</label>`).join("")}</div>
+    </div>`;
+  }).join("")}</div>`;
+}
+
+/** Keep each category checkbox in step with its fields (ticked, unticked, or partly). */
+function wireFieldPicker(root, onResize) {
+  for (const group of root.querySelectorAll(".dm-cat[data-cat]")) {
+    const toggle = group.querySelector(".dm-cat-toggle");
+    const boxes = [...group.querySelectorAll(".dm-fields input")];
+    const fields = group.querySelector(".dm-fields");
+    const update = () => {
+      const n = boxes.filter(b => b.checked).length;
+      toggle.checked = n === boxes.length;
+      toggle.indeterminate = n > 0 && n < boxes.length;
+      group.querySelector(".dm-count").textContent = n && n < boxes.length ? `${n} of ${boxes.length}` : "";
+    };
+    toggle.addEventListener("change", () => { for (const b of boxes) b.checked = toggle.checked; update(); });
+    for (const b of boxes) b.addEventListener("change", update);
+    group.querySelector(".dm-expand").addEventListener("click", () => {
+      fields.hidden = !fields.hidden;
+      group.classList.toggle("open", !fields.hidden);
+      onResize?.();
+    });
+    update();
+  }
+}
+
+const readFieldPicker = form => ALL_FIELDS.filter(k => form.elements[`f.${k}`]?.checked);
+
+function itemTextSelect(name, selected, defaultLabel = null) {
+  return `<select name="${name}">${defaultLabel ? `<option value="">${esc(defaultLabel)}</option>` : ""}
+    ${Object.entries(ITEM_TEXT).map(([k, v]) => `<option value="${k}" ${k === selected ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>`;
+}
+
+class DescriptionSettings extends ApplicationV2 {
+  static DEFAULT_OPTIONS = {
+    id: "duel-minis-description",
+    tag: "form",
+    classes: ["duel-minis-assign", "duel-minis-describe-menu"],
+    window: { title: "Duel Minis: picture and description", icon: "fa-solid fa-id-card" },
+    position: { width: 480, height: "auto" },
+    form: { handler: DescriptionSettings.#onSubmit, closeOnSubmit: true },
+    actions: { reset: DescriptionSettings.#onReset }
+  };
+
+  async _renderHTML() {
+    const cfg = game.settings.get(MODULE_ID, "description") ?? {};
+    const div = document.createElement("div");
+    div.innerHTML = `
+      <p class="hint">What a <b>picture and description</b> tap shows. Tick a category for all of it, or open it
+        (<i class="fa-solid fa-chevron-down"></i>) to pick single fields. Each mini can override this in its assign/reassign dialog.</p>
+      <fieldset><legend>Characters &amp; monsters</legend>${fieldPickerHTML(defaultFields())}</fieldset>
+      <fieldset><legend>Items</legend><div class="form-group"><label>Show</label>
+        <div class="form-fields">${itemTextSelect("itemText", ITEM_TEXT[cfg.itemText] ? cfg.itemText : "chat")}</div></div>
+        <p class="hint">Unidentified items always show their unidentified name, unless a mini is set to the full description.</p></fieldset>
+      <footer class="form-footer">
+        <button type="button" data-action="reset"><i class="fa-solid fa-rotate-left"></i> Defaults</button>
+        <button type="submit"><i class="fa-solid fa-floppy-disk"></i> Save</button>
+      </footer>`;
+    return div;
+  }
+
+  _replaceHTML(result, content) {
+    content.replaceChildren(result);
+  }
+
+  _onRender(context, options) {
+    super._onRender?.(context, options);
+    wireFieldPicker(this.element, () => this.setPosition({ height: "auto" }));
+  }
+
+  static async #onSubmit(event, form) {
+    await game.settings.set(MODULE_ID, "description", { fields: readFieldPicker(form), itemText: form.elements.itemText.value });
+  }
+
+  static async #onReset() {
+    await game.settings.set(MODULE_ID, "description", game.settings.settings.get(`${MODULE_ID}.description`).default);
+    this.render();
+  }
+}
+
+/* -------------------------------------------- */
 /*  Assign dialog                               */
 /* -------------------------------------------- */
 
 /** Ask the GM what a tag should be: pick an actor, or drag in any Actor/Item/Macro. Returns {uuid,label} or null. */
-async function promptAssign(uid, { label = "", currentUuid = null, action = "", title = "New mini detected" } = {}) {
+async function promptAssign(uid, { label = "", currentUuid = null, action = "", fields = null, itemText = "", title = "New mini detected" } = {}) {
   const actors = game.actors.filter(a => a.isOwner);
   const byType = Object.groupBy(actors, a => a.type);
   const typeOrder = Object.keys(byType).sort((a, b) => (a === "character" ? -1 : b === "character" ? 1 : a.localeCompare(b)));
@@ -549,10 +783,29 @@ async function promptAssign(uid, { label = "", currentUuid = null, action = "", 
         <div class="form-fields"><select name="action">
           <option value="">Default: ${esc(TAP_ACTIONS[game.settings.get(MODULE_ID, "tapAction")]?.label)}</option>
           ${Object.entries(TAP_ACTIONS).map(([k, v]) => `<option value="${k}" ${k === action ? "selected" : ""}>${esc(v.label)}</option>`).join("")}
-        </select></div></div>`,
+        </select></div></div>
+      <fieldset class="dm-describe"><legend>Description shows</legend>
+        <div class="dm-for-actor">${fieldPickerHTML(fields ?? defaultFields())}</div>
+        <div class="dm-for-item form-group"><label>Item text</label><div class="form-fields">${
+          itemTextSelect("itemText", itemText, `Default: ${ITEM_TEXT[itemTextFor(null)]}`)}</div></div>
+      </fieldset>`,
     render: (event, dialog) => {
       const zone = dialog.element.querySelector(".dm-drop");
       const select = dialog.element.querySelector("select[name=uuid]");
+      const actionSel = dialog.element.querySelector("select[name=action]");
+      // Only show the description options that apply to what's picked, and only for "picture and description".
+      const sync = () => {
+        const type = foundry.utils.parseUuid(select.value)?.type;
+        const card = tapActionFor(actionSel.value || null) === "card";
+        dialog.element.querySelector(".dm-describe").hidden = !card || !["Actor", "Item"].includes(type);
+        dialog.element.querySelector(".dm-for-actor").hidden = type !== "Actor";
+        dialog.element.querySelector(".dm-for-item").hidden = type !== "Item";
+        dialog.setPosition({ height: "auto" });
+      };
+      select.addEventListener("change", sync);
+      actionSel.addEventListener("change", sync);
+      wireFieldPicker(dialog.element, () => dialog.setPosition({ height: "auto" }));
+      sync();
       zone.addEventListener("dragover", e => { e.preventDefault(); zone.classList.add("hover"); });
       zone.addEventListener("dragleave", () => zone.classList.remove("hover"));
       zone.addEventListener("drop", async e => {
@@ -565,15 +818,20 @@ async function promptAssign(uid, { label = "", currentUuid = null, action = "", 
           `<option class="dm-dropped" value="${doc.uuid}">${esc(doc.name)} (${doc.documentName}${doc.pack ? ", compendium" : ""})</option>`);
         select.value = doc.uuid;
         zone.innerHTML = `<i class="${TYPE_ICONS[doc.documentName]}"></i> ${esc(doc.name)}`;
+        sync();
       });
     },
     ok: {
       label: "Assign", icon: "fa-solid fa-check",
-      callback: (event, button) => ({
-        uuid: button.form.elements.uuid.value,
-        label: button.form.elements.label.value.trim(),
-        action: button.form.elements.action.value || null
-      })
+      callback: (event, button) => {
+        const f = button.form.elements;
+        const picked = readFieldPicker(button.form);
+        const same = picked.join() === defaultFields().sort((a, b) => ALL_FIELDS.indexOf(a) - ALL_FIELDS.indexOf(b)).join(); // = default → keep following it
+        return {
+          uuid: f.uuid.value, label: f.label.value.trim(), action: f.action.value || null,
+          fields: same ? null : picked, sections: null, itemText: f.itemText.value || null
+        };
+      }
     }
   });
   if (!result?.uuid) return null;
@@ -882,7 +1140,7 @@ class BindingsManager extends ApplicationV2 {
     const b = Bindings.get(target.closest("tr").dataset.uid);
     if (!b) return;
     const { doc } = await effectiveDoc(b);
-    if (doc) await tapDocument(doc, b.action);
+    if (doc) await tapDocument(doc, b);
   }
 
   static async #onFlip(event, target) {
@@ -896,7 +1154,8 @@ class BindingsManager extends ApplicationV2 {
     const uid = target.closest("tr").dataset.uid;
     const b = Bindings.get(uid);
     const { doc } = await effectiveDoc(b);
-    const picked = await promptAssign(uid, { label: b?.label, currentUuid: b?.uuid ?? doc?.uuid, action: b?.action, title: "Reassign mini" });
+    const picked = await promptAssign(uid, { label: b?.label, currentUuid: b?.uuid ?? doc?.uuid, action: b?.action,
+      fields: b?.fields ?? (b?.sections ? fieldsFor(b) : null), itemText: ITEM_TEXT[b?.itemText] ? b.itemText : "", title: "Reassign mini" });
     if (!picked) return;
     const same = picked.uuid === b?.uuid;
     await Bindings.set(uid, { ...picked, written: same ? b.written : null, choice: explicitChoice(b, picked.uuid) });

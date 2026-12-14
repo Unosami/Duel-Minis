@@ -63,9 +63,11 @@ The script installs pcscd/libccid, blacklists the kernel `pn533` driver, install
   - **Bring it into the game** (the default; see the next two points);
   - **Open its sheet** on the GM's screen;
   - **Show its picture**;
-  - **Show its picture and description**. Characters and monsters show their **public biography**. Items show their **chat description**, or their full description if that's empty. Unidentified items show only their unidentified name and description. The GM-only biography is never shown.
+  - **Show its picture and description**. Choose what it includes in **Configure Settings → Duel Minis → Picture and description → Choose what's shown**. You can also choose for a single mini in its assign/reassign dialog.
+    - **Characters and monsters:** tick a whole category (public biography, appearance, characteristics, personality, GM-only biography). The *public biography* is an NPC's **Public** box, or a character's **Biography** with its secret blocks removed (just what players see on a limited character sheet). The *GM-only biography* adds an NPC's **Details** box, or the secret blocks of a character's Biography. Or open a category with ⌄ and pick single fields, e.g. only eyes and hair, or only flaws. By default it shows the public biography, appearance and characteristics.
+    - **Items:** **Chat description** (the default) uses the chat description. If that's empty, it falls back to the unidentified description for unidentified items, otherwise the full description. You can also pick the full or unidentified description. Unidentified items show their unidentified name unless that mini is set to the full description.
 
-  Pictures pop up for the players as well, unless you turn off **Show pictures to players too**. You can give a single mini its own tap action in its assign/reassign dialog (**When tapped**). For example, NPC minis can show a portrait while monster minis place tokens.
+  Pictures pop up for the players as well, unless you turn off **Show pictures to players too**. You can give a single mini its own tap action in its assign/reassign dialog (**When tapped**), and its own **Description shows** choices. For example, NPC minis can show a portrait while monster minis place tokens.
 - **Already on the scene:** the default "smart" mode highlights a linked actor (such as a PC) instead of duplicating it, and adds another token for unlinked actors (monsters). You can change this in the module settings.
 - **Manage minis** (Configure Settings → Duel Minis) lists every tag, including minis that only carry data on their sticker (marked with a memory-card icon). Those appear once they've been tapped in this world. Each row has these buttons:
   - ▶ do what a tap does, now
