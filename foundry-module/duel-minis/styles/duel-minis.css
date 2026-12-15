@@ -37,3 +37,9 @@
 .duel-minis-showcase .dm-show-top { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-start; }
 .duel-minis-showcase .dm-show-top .dm-show-img { flex: 1 1 260px; max-width: 55%; min-width: 200px; margin: 0; }
 .duel-minis-showcase .dm-show-side { flex: 1 1 220px; min-width: 0; max-height: 60vh; overflow-y: auto; }
+.duel-minis-assign .dm-extra-list { list-style: none; margin: 0 0 0.5rem; padding: 0; }
+.duel-minis-assign .dm-extra-list li { display: flex; align-items: center; gap: 0.5rem; padding: 0.2rem 0; }
+.duel-minis-assign .dm-extra-list li small { opacity: 0.7; }
+.duel-minis-assign .dm-extra-list .dm-extra-remove { margin-left: auto; padding: 0 0.3rem; }
+.duel-minis-assign .dm-extra-drop { margin-bottom: 0; font-size: 0.9em; }
+.duel-minis-manager .dm-extras-note { opacity: 0.8; }

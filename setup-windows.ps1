@@ -53,6 +53,27 @@ Start-Process -FilePath $pythonw -ArgumentList $bridgeArgs -WorkingDirectory $He
 Start-Sleep -Seconds 2
 if (Test-Path $logFile) { Get-Content $logFile -Tail 5 }
 
+Write-Host "==> Windows smart-card driver search"
+# Windows looks for a "smart card driver" whenever it sees a new NFC sticker, and can hold the reader while it does,
+# so the first tap of a sticker sometimes gets lost. Group policy "Turn on Smart Card Plug and Play service" = off.
+$scKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\ScPnP"
+$scNow = (Get-ItemProperty -Path $scKey -Name EnableScPnP -ErrorAction SilentlyContinue).EnableScPnP
+if ($scNow -eq 0) {
+    Write-Host "    Already off."
+} else {
+    Write-Host "    Windows searches for a 'driver' when an NFC sticker touches the reader, which can swallow the first tap."
+    $ans = Read-Host "    Turn that search off? Windows will ask for administrator permission. (Y/n)"
+    if ($ans -notmatch '^[nN]') {
+        $cmd = "New-Item -Path '$scKey' -Force | Out-Null; Set-ItemProperty -Path '$scKey' -Name EnableScPnP -Value 0 -Type DWord"
+        try {
+            Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -Command `"$cmd`""
+            Write-Host "    Turned off."
+        } catch {
+            Write-Host "    Skipped (administrator permission wasn't given)." -ForegroundColor Yellow
+        }
+    }
+}
+
 $name = $env:COMPUTERNAME
 $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" }).IPAddress -join ", "

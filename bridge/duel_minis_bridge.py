@@ -4,7 +4,8 @@ over a WebSocket. Works on Linux (pcscd) and Windows (built-in Smart Card servic
 
 Messages sent to Foundry (JSON):
   {"type": "status", "reader": "<reader name>" | null}
-  {"type": "tag", "uid": "04A1B2C3D4E5F6", "text": "<NDEF text record>" | null}
+  {"type": "tag", "uid": "04A1B2C3D4E5F6", "text": "<NDEF text record>" | null, "textRead": true|false}
+    textRead false: the tag left the reader (or kept failing) before its data could be read; text is unknown.
   {"type": "removed", "uid": "04A1B2C3D4E5F6"}
   {"type": "writeResult", "id": "...", "ok": true|false, "uid": "...", "text": "...", "error": "..."}
 
@@ -38,6 +39,7 @@ from smartcard.scard import SCARD_LEAVE_CARD
 log = logging.getLogger("duel-minis")
 
 GET_UID = [0xFF, 0xCA, 0x00, 0x00, 0x00]
+HOLD_TAP_SECONDS = 15
 
 
 class TagError(Exception):
@@ -160,7 +162,7 @@ def write_text(conn, text):
 # ---------------------------------------------------------------------------
 
 class TagReader(threading.Thread):
-    def __init__(self, on_event, reader_hint="ACR122", interval=0.2):
+    def __init__(self, on_event, reader_hint="ACR122", interval=0.1):
         super().__init__(daemon=True)
         self.on_event = on_event
         self.reader_hint = reader_hint.lower()
@@ -169,6 +171,8 @@ class TagReader(threading.Thread):
         self.current_uid = None
         self.writes = queue.Queue()
         self.pending = []
+        self.read_tries = 0  # failed reads of the tag that just arrived (it may still be sliding into place)
+        self.reading = None  # UID of a tag whose data we're still trying to read
 
     def request_write(self, req):
         req.setdefault("deadline", time.time() + float(req.get("timeout") or 20))
@@ -229,7 +233,13 @@ class TagReader(threading.Thread):
                     self.on_event({"type": "writeResult", "id": req.get("id"), "ok": False,
                                    "uid": uid, "error": str(e)})
 
+    def _report_tag(self, uid, text, text_read=True):
+        log.info("Tag detected: %s%s", uid, f"  text={text!r}" if text else "" if text_read else "  (sticker data not read)")
+        # text_read False: the tag left before its data could be read. Foundry still knows the mini by its UID.
+        self.on_event({"type": "tag", "uid": uid, "text": text, "textRead": text_read})
+
     def run(self):
+        last_error = None
         while True:
             reader = self._pick_reader()
             self._set_reader(reader)
@@ -239,22 +249,46 @@ class TagReader(threading.Thread):
             conn = None
             try:
                 uid, conn = self._poll(reader)
+                # A quick tap can leave the reader while its data is still being read. Never drop it: the UID is
+                # enough for minis assigned in Foundry.
+                if self.reading and self.reading != uid:
+                    log.info("Tag %s left the reader before its sticker data could be read", self.reading)
+                    self._report_tag(self.reading, None, text_read=False)
+                    self.reading, self.read_tries = None, 0
                 if uid != self.current_uid:
                     if self.current_uid:
                         log.info("Tag removed: %s", self.current_uid)
                         self.on_event({"type": "removed", "uid": self.current_uid})
+                        self.current_uid = None
                     if uid:
+                        text_read = True
                         try:
                             text = read_text(conn)
+                            # A tag that's still sliding into the field can read as blank: check once more.
+                            if text is None and self.read_tries == 0:
+                                raise TagError("blank on the first read")
                         except Exception as e:
-                            log.debug("No NDEF data on %s: %s", uid, e)
+                            # A tag that's still moving into the field often fails its first read: try a few more polls
+                            # before deciding it has no data, or a mini that carries its identity looks blank.
+                            self.read_tries += 1
+                            if self.read_tries < 4:
+                                log.debug("Read of %s failed (try %d), retrying: %s", uid, self.read_tries, e)
+                                self.reading = uid
+                                time.sleep(self.interval)
+                                continue
+                            log.info("No NDEF data on %s: %s", uid, e)
                             text = None
-                        log.info("Tag detected: %s%s", uid, f"  text={text!r}" if text else "")
-                        self.on_event({"type": "tag", "uid": uid, "text": text})
+                            # Only an unformatted sticker is known to be blank; other errors mean we couldn't tell.
+                            text_read = "NDEF-formatted" in str(e)
+                        self.reading, self.read_tries = None, 0
+                        self._report_tag(uid, text, text_read)
                     self.current_uid = uid
                 self._handle_writes(uid, conn)
+                last_error = None
             except Exception as e:  # reader unplugged mid-read, service restart, etc.
-                log.debug("Poll error: %s", e)
+                if str(e) != last_error:  # log each new kind of problem once, not every poll
+                    log.info("Reader poll error: %s", e)
+                last_error = str(e)
             finally:
                 if conn:
                     try:
@@ -378,7 +412,21 @@ async def serve(host, port, reader_hint):
         except Exception:
             clients.discard(ws)
 
+    held = {}  # a tap made while no Foundry page was connected, delivered when one connects soon after
+
+    async def deliver_held(ws):
+        # Wait a moment: "Find my reader" opens test connections that close right after the hello.
+        await asyncio.sleep(1.5)
+        if ws in clients and held and time.time() - held["at"] < HOLD_TAP_SECONDS:
+            log.info("Delivering the held tap %s", held["msg"]["uid"])
+            msg = held["msg"]
+            held.clear()
+            await _safe_send(ws, json.dumps(msg))
+
     def broadcast(msg):
+        if not clients and msg.get("type") == "tag":
+            held.update(msg=msg, at=time.time())
+            log.info("No Foundry page connected yet: holding this tap for %ds", HOLD_TAP_SECONDS)
         data = json.dumps(msg)
         for ws in list(clients):
             asyncio.ensure_future(_safe_send(ws, data))
@@ -390,6 +438,8 @@ async def serve(host, port, reader_hint):
         log.info("Foundry client connected (%d total)", len(clients))
         try:
             await ws.send(json.dumps({"type": "status", "reader": tag_reader.reader_name}))
+            if held:
+                asyncio.ensure_future(deliver_held(ws))
             async for raw in ws:
                 try:
                     msg = json.loads(raw)

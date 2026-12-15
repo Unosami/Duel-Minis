@@ -6,14 +6,37 @@
  *   1. this world's assignment for the tag's UID (world setting)
  *   2. a reference written onto the tag itself ("dm1|<uuid>|<name>"), which works across worlds
  *   3. otherwise the GM is asked to assign it.
- * Actors are placed as tokens, Items are given to the selected token's actor, Macros are run.
+ * Actors are placed as tokens, Items are given to the selected token's actor, Macros are run, Journal entries (or
+ * pages) are opened and shown to players, Playlists (or tracks) start/stop, and dnd5e Encounters are placed and put
+ * into combat.
  */
 const MODULE_ID = "duel-minis";
 const TAG_PREFIX = "dm1|";
 const TAG_TEXT_MAX = 130; // bytes; keeps the NDEF message within a 144-byte NTAG213
-const SUPPORTED = ["Actor", "Item", "Macro"];
+const SUPPORTED = ["Actor", "Item", "Macro", "JournalEntry", "JournalEntryPage", "Playlist", "PlaylistSound"];
 const LIBRARY = { Actor: `${MODULE_ID}.mini-library-actors`, Item: `${MODULE_ID}.mini-library-items` };
-const TYPE_ICONS = { Actor: "fa-solid fa-user", Item: "fa-solid fa-suitcase", Macro: "fa-solid fa-code" };
+const TYPE_ICONS = {
+  Actor: "fa-solid fa-user", Item: "fa-solid fa-suitcase", Macro: "fa-solid fa-code",
+  JournalEntry: "fa-solid fa-book-open", JournalEntryPage: "fa-solid fa-file-lines",
+  Playlist: "fa-solid fa-music", PlaylistSound: "fa-solid fa-music", Encounter: "fa-solid fa-skull"
+};
+const TYPE_LABELS = {
+  Actor: "Actor", Item: "Item", Macro: "Macro", JournalEntry: "Journal entry", JournalEntryPage: "Journal page",
+  Playlist: "Playlist", PlaylistSound: "Music track", Encounter: "Encounter"
+};
+/** Pictures for documents that don't have one of their own. */
+const TYPE_IMAGES = {
+  JournalEntry: "icons/svg/book.svg", JournalEntryPage: "icons/svg/book.svg",
+  Playlist: "icons/svg/sound.svg", PlaylistSound: "icons/svg/sound.svg"
+};
+/** A dnd5e encounter: its own actor type since dnd5e 5, a group of type "encounter" before that. */
+const isEncounter = doc => doc?.documentName === "Actor"
+  && (doc.type === "encounter" || (doc.type === "group" && doc.system?.type?.value === "encounter"));
+/** "Actor", "Item", …, or "Encounter" for a dnd5e encounter. */
+const kindOf = doc => (isEncounter(doc) ? "Encounter" : doc?.documentName ?? "");
+const docImg = doc => doc?.img || TYPE_IMAGES[doc?.documentName] || "icons/svg/mystery-man.svg";
+/** Tap actions that only make sense for these types; anything else falls back to "use". */
+const PICTURE_TYPES = ["Actor", "Item"];
 const DEFAULT_PORT = 8765;
 /** What a "picture and description" tap can show about a character, by category. `def`: on by default. */
 const DESCRIBE = {
@@ -35,20 +58,44 @@ const DESCRIBE = {
     fields: { secret: "GM-only biography" }
   }
 };
-const ALL_FIELDS = Object.values(DESCRIBE).flatMap(c => Object.keys(c.fields));
-/** Which description an Item shows. */
-const ITEM_TEXT = {
-  chat: "Chat description (if empty: the unidentified description for unidentified items, otherwise the full one)",
-  full: "Full description",
-  unidentified: "Unidentified description"
+/** What a "picture and description" tap can show about an item, by category. `def`: on by default (true = all). */
+const ITEM_DESCRIBE = {
+  text: {
+    label: "Description", def: ["chat"], fields: {
+      chat: "Chat description (if empty: the unidentified description for unidentified items, otherwise the full one)",
+      full: "Full description",
+      unidentified: "Unidentified description (unidentified items only)"
+    }
+  },
+  details: {
+    label: "Details", def: ["type", "rarity", "attunement", "properties", "damage", "armor", "range"], fields: {
+      type: "Type", rarity: "Rarity", attunement: "Attunement", properties: "Properties", damage: "Damage",
+      armor: "Armor class", range: "Range", weight: "Weight", price: "Price", uses: "Uses / charges"
+    }
+  },
+  reveal: {
+    label: "Reveal unidentified items (real name, full description, rarity, attunement, properties, damage, price, uses: spoilers!)",
+    def: false, fields: { reveal: "Reveal unidentified items" }
+  }
 };
+const fieldsOf = config => Object.values(config).flatMap(c => Object.keys(c.fields));
+const defaultsOf = config => Object.values(config).flatMap(c => c.def === true ? Object.keys(c.fields) : Array.isArray(c.def) ? c.def : []);
+const ALL_FIELDS = fieldsOf(DESCRIBE);
+const ALL_ITEM_FIELDS = fieldsOf(ITEM_DESCRIBE);
+/** Items set up before 1.8 stored one description source; turn it into fields. */
+function legacyItemFields(source) {
+  const details = ITEM_DESCRIBE.details.def;
+  if (source === "full") return ["full", ...details, "reveal"];
+  if (source === "unidentified") return ["unidentified", ...details];
+  return ["chat", ...details];
+}
 const SOCKET = `module.${MODULE_ID}`;
 /** What tapping a mini can do. "use" is the classic behaviour: place / give / run. */
 const TAP_ACTIONS = {
-  use: { label: "Bring it into the game (place token, give item, run macro)", icon: "fa-solid fa-play" },
+  use: { label: "Bring it into the game (place token, give item, run macro, show journal, play music, start encounter)", icon: "fa-solid fa-play" },
   sheet: { label: "Open its sheet (on my screen)", icon: "fa-solid fa-book-open" },
-  image: { label: "Show its picture", icon: "fa-solid fa-image" },
-  card: { label: "Show its picture and description", icon: "fa-solid fa-id-card" }
+  image: { label: "Show its picture (characters and items)", icon: "fa-solid fa-image" },
+  card: { label: "Show its picture and description (characters and items)", icon: "fa-solid fa-id-card" }
 };
 const { DialogV2, ApplicationV2 } = foundry.applications.api;
 const TextEditorImpl = () => foundry.applications.ux.TextEditor.implementation;
@@ -83,7 +130,7 @@ function registerSettings() {
   });
   game.settings.register(MODULE_ID, "description", {
     scope: "world", config: false, type: Object,
-    default: { fields: Object.values(DESCRIBE).filter(c => c.def).flatMap(c => Object.keys(c.fields)), itemText: "chat" }
+    default: { fields: defaultsOf(DESCRIBE), itemFields: defaultsOf(ITEM_DESCRIBE) }
   });
   game.settings.registerMenu(MODULE_ID, "descriptionMenu", {
     name: "Picture and description", label: "Choose what's shown", icon: "fa-solid fa-id-card",
@@ -256,7 +303,10 @@ const Bridge = {
         else if (!msg.reader && had) notify("warn", "NFC reader disconnected.");
         BindingsManager.instance?.render();
       }
-      else if (msg.type === "tag" && msg.uid) onTag(msg.uid, msg.text);
+      else if (msg.type === "tag" && msg.uid) {
+        console.log(`${MODULE_ID} | tap: ${msg.uid}${msg.text ? ` (sticker: ${msg.text})` : msg.textRead === false ? " (sticker not read)" : ""}`);
+        onTag(msg.uid, msg.text, msg.textRead !== false);
+      }
       else if (msg.type === "writeResult") this.requests.get(msg.id)?.(msg);
     });
     ws.addEventListener("close", () => {
@@ -285,7 +335,13 @@ const Bridge = {
         + "(No reader on this computer? Turn off \"Listen for NFC taps\" in the module settings.)");
     }
     this.timer = setTimeout(() => this.connect(), this.retryMs);
-    this.retryMs = Math.min(this.retryMs * 2, 15000);
+    this.retryMs = Math.min(this.retryMs * 2, 5000);
+  },
+
+  /** Coming back to this tab: if the bridge isn't connected, try again now rather than at the next scheduled retry. */
+  wake() {
+    if (this.connected || !this.shouldConnect() || this.socket?.readyState === WebSocket.CONNECTING) return;
+    this.reconnect();
   },
 
   reconnect() {
@@ -320,12 +376,28 @@ const Bridge = {
 
 let busy = false; // ignore taps while a dialog, placement or tag write is in progress
 
-async function onTag(uid, text) {
-  if (busy) return;
+/* Shift held while tapping → open that mini's setup instead of using it. */
+let shiftHeld = false;
+for (const type of ["keydown", "keyup"]) window.addEventListener(type, e => { shiftHeld = e.shiftKey; }, true);
+window.addEventListener("blur", () => { shiftHeld = false; });
+const isShiftHeld = () => shiftHeld || !!game.keyboard?.isModifierActive?.("Shift");
+
+/** `textRead` false: the mini left the reader before its sticker data could be read (its UID is still known). */
+async function onTag(uid, text, textRead = true) {
+  if (busy === "write") return; // the mini is on the reader to be written
+  if (busy) {
+    console.log(`${MODULE_ID} | tap ignored: a Duel Minis dialog or action is still in progress`);
+    return notify("warn", "finish the open Duel Minis window first, then tap again.");
+  }
   busy = true;
   try {
-    const doc = await resolveTag(uid, text);
-    if (doc) await tapDocument(doc, Bindings.get(uid));
+    if (isShiftHeld()) {
+      console.log(`${MODULE_ID} | Shift held: opening the setup for ${uid}`);
+      if (textRead) await rememberTagRef(uid, parseTagText(text));
+      return await setupMini(uid);
+    }
+    const doc = await resolveTag(uid, text, textRead);
+    if (doc) await tapMini(doc, Bindings.get(uid));
   } catch (err) {
     console.error(`${MODULE_ID} |`, err);
     notify("error", err.message);
@@ -347,8 +419,14 @@ async function resolveTagRef(ref) {
   try { doc = await fromUuid(ref.uuid); } catch { /* pack missing in this world */ }
   if (!doc && ref.name) {
     const type = foundry.utils.parseUuid(ref.uuid)?.type;
-    const collection = { Actor: game.actors, Item: game.items, Macro: game.macros }[type];
-    doc = collection?.getName(ref.name) ?? null;
+    const embedded = { JournalEntryPage: [game.journal, "pages"], PlaylistSound: [game.playlists, "sounds"] }[type];
+    if (embedded) {
+      const [parents, field] = embedded;
+      doc = parents.contents.flatMap(p => p[field].contents).find(d => d.name === ref.name) ?? null;
+    } else {
+      const collection = { Actor: game.actors, Item: game.items, Macro: game.macros, JournalEntry: game.journal, Playlist: game.playlists }[type];
+      doc = collection?.getName(ref.name) ?? null;
+    }
   }
   return doc;
 }
@@ -381,8 +459,8 @@ function sameMini(binding, worldDoc, ref, tagDoc) {
 
 /** The world assignment and the sticker disagree: ask which this mini should be here. Returns "world" | "tag" | null. */
 async function promptChoice(binding, worldDoc, tagDoc) {
-  const card = (doc, what) => `<div class="dm-choice"><img src="${esc(doc.img)}" width="48" height="48">
-    <div><b>${esc(doc.name)}</b><br><small>${what} · ${doc.documentName}${doc.pack ? " (compendium)" : ""}</small></div></div>`;
+  const card = (doc, what) => `<div class="dm-choice"><img src="${esc(docImg(doc))}" width="48" height="48">
+    <div><b>${esc(doc.name)}</b><br><small>${what} · ${TYPE_LABELS[kindOf(doc)]}${doc.pack ? " (compendium)" : ""}</small></div></div>`;
   return DialogV2.wait({
     window: { title: "Which mini is this?", icon: "fa-solid fa-right-left" },
     classes: ["duel-minis-assign"],
@@ -397,13 +475,35 @@ async function promptChoice(binding, worldDoc, tagDoc) {
   });
 }
 
-async function resolveTag(uid, text) {
-  let binding = Bindings.get(uid);
-  const ref = parseTagText(text);
+/** Note what the sticker carries, so the mini is listed in Manage minis. */
+async function rememberTagRef(uid, ref) {
+  const binding = Bindings.get(uid);
   if (ref && (binding?.tag?.uuid !== ref.uuid || binding?.tag?.name !== ref.name)) {
-    await Bindings.set(uid, { tag: { uuid: ref.uuid, name: ref.name } }); // so it's listed in Manage minis
-    binding = Bindings.get(uid);
+    await Bindings.set(uid, { tag: { uuid: ref.uuid, name: ref.name } });
   }
+}
+
+/** Open a mini's setup (what it is, label, tap action, description, what else happens) and save the answer. */
+async function setupMini(uid) {
+  const b = Bindings.get(uid);
+  const { doc } = await effectiveDoc(b);
+  const picked = await promptAssign(uid, {
+    label: b?.label || b?.tag?.name || "", currentUuid: b?.uuid ?? doc?.uuid, action: b?.action,
+    fields: b?.fields ?? (b?.sections ? fieldsFor(b) : null), itemFields: hasOwnItemFields(b) ? itemFieldsFor(b) : null,
+    extras: b?.extras ?? [], title: b ? "Set up mini" : "New mini detected"
+  });
+  if (!picked) return;
+  const same = picked.uuid === b?.uuid;
+  await Bindings.set(uid, { ...picked, written: same ? b.written : null, choice: explicitChoice(b, picked.uuid) });
+  notify("info", `saved the setup for ${picked.label || (await fromUuid(picked.uuid))?.name || "this mini"}.`);
+}
+
+async function resolveTag(uid, text, textRead = true) {
+  // Sticker not read this time: go by what it said last time.
+  const remembered = Bindings.get(uid)?.tag;
+  const ref = textRead ? parseTagText(text) : (remembered ? { uuid: remembered.uuid, name: remembered.name } : null);
+  if (textRead) await rememberTagRef(uid, ref);
+  let binding = Bindings.get(uid);
   let worldDoc = null;
   if (binding?.uuid) {
     worldDoc = await fromUuid(binding.uuid).catch(() => null);
@@ -423,6 +523,10 @@ async function resolveTag(uid, text) {
   }
   if (worldDoc) return worldDoc;
   if (tagDoc) return tagDoc;
+  if (!textRead && !binding?.uuid) {
+    notify("warn", "the mini left the reader before its sticker could be read. Hold it on the reader a moment longer and tap again.");
+    return null;
+  }
   if (ref) notify("warn", `this mini says it's "${ref.name || ref.uuid}", but that isn't available in this world. Pick something for it.`);
 
   // Nothing usable: ask.
@@ -439,34 +543,199 @@ function tapActionFor(action) {
   return TAP_ACTIONS[action] ? action : game.settings.get(MODULE_ID, "tapAction");
 }
 
+/** A tap: do what the mini is set to do, then everything attached to it ("Also on tap"). */
+async function tapMini(doc, binding) {
+  await tapDocument(doc, binding);
+  for (const uuid of binding?.extras ?? []) {
+    const extra = await fromUuid(uuid).catch(() => null);
+    if (!extra) {
+      notify("warn", `something attached to "${binding.label || doc.name}" no longer exists. Remove it in the mini's setup.`);
+      continue;
+    }
+    try {
+      // Attached music keeps playing when the mini is tapped again (e.g. to show the boss's picture once more).
+      if (["Playlist", "PlaylistSound"].includes(extra.documentName)) await toggleMusic(extra, { toggle: false });
+      else await useDocument(extra);
+    } catch (err) {
+      console.error(`${MODULE_ID} |`, err);
+      notify("error", `${extra.name}: ${err.message}`);
+    }
+  }
+}
+
 /** Do whatever a tap on this mini is set to do. `binding` carries the mini's own choices (may be null). */
 async function tapDocument(doc, binding) {
-  switch (tapActionFor(binding?.action)) {
-    case "sheet": return doc.sheet?.render(true);
+  let action = tapActionFor(binding?.action);
+  if (["image", "card"].includes(action) && !PICTURE_TYPES.includes(doc.documentName)) action = "use";
+  switch (action) {
+    case "sheet": return doc.documentName === "JournalEntryPage" ? openJournal(doc) : doc.sheet?.render(true);
     case "image": return showMini(doc, { withText: false });
     case "card": return showMini(doc, { withText: true, binding });
     default: return useDocument(doc);
   }
 }
 
-/** Do the thing a tapped mini means: place an Actor, give an Item, run a Macro. */
+/** Do the thing a tapped mini means: place an Actor (or run an Encounter), give an Item, run a Macro, show a Journal, play music. */
 async function useDocument(doc) {
   switch (doc.documentName) {
-    case "Actor": return placeActor(await worldCopy(doc));
+    case "Actor": return isEncounter(doc) ? runEncounter(doc) : placeActor(await worldCopy(doc));
     case "Item": return giveItem(doc);
     case "Macro": return doc.execute();
+    case "JournalEntry":
+    case "JournalEntryPage": return showJournal(doc);
+    case "Playlist":
+    case "PlaylistSound": return toggleMusic(doc);
     default: notify("warn", `don't know what to do with a ${doc.documentName}.`);
   }
 }
 
-/** Compendium Actors can't be placed directly: reuse an earlier import, or import it now. */
+/** Compendium Actors and Playlists can't be used directly: reuse an earlier import, or import it now. */
 async function worldCopy(doc) {
   if (!doc.pack) return doc;
-  const existing = game.actors.find(a => a._stats?.compendiumSource === doc.uuid);
+  const collection = game.collections.get(doc.documentName);
+  const existing = collection.find(d => d._stats?.compendiumSource === doc.uuid);
   if (existing) return existing;
-  const imported = await game.actors.importFromCompendium(doc.compendium, doc.id);
+  const imported = await collection.importFromCompendium(doc.compendium, doc.id);
   notify("info", `imported ${imported.name} into this world.`);
   return imported;
+}
+
+/* -------------------------------------------- */
+/*  Journals                                    */
+/* -------------------------------------------- */
+
+/** Open a journal entry (or the entry at one page) on this screen only. */
+function openJournal(doc) {
+  const page = doc.documentName === "JournalEntryPage" ? doc : null;
+  const entry = page ? page.parent : doc;
+  return entry.sheet.render(true, page ? { pageId: page.id } : {});
+}
+
+/** Open a journal entry or page, and show it to the players too if pictures are shared with them. */
+async function showJournal(doc) {
+  if (!game.settings.get(MODULE_ID, "shareWithPlayers")) return openJournal(doc);
+  const Journal = foundry.documents?.collections?.Journal ?? globalThis.Journal;
+  try {
+    // force: players see it even if they have no permission on it. This also opens it here.
+    await Journal.show(doc, { force: true });
+  } catch (err) {
+    console.warn(`${MODULE_ID} | couldn't show ${doc.name} to players`, err);
+    notify("warn", `couldn't show ${doc.name} to the players (${err.message}). Opened it on your screen only.`);
+    return openJournal(doc);
+  }
+}
+
+/* -------------------------------------------- */
+/*  Music                                       */
+/* -------------------------------------------- */
+
+/**
+ * Start a playlist or track, stopping any other music. If it's already playing, a tap stops it (`toggle`),
+ * or leaves it playing (music that comes along with another mini).
+ */
+async function toggleMusic(doc, { toggle = true } = {}) {
+  let sound = doc.documentName === "PlaylistSound" ? doc : null;
+  let playlist = sound ? sound.parent : doc;
+  if (playlist.pack) { // compendium playlists can't play: use (or make) a world copy
+    playlist = await worldCopy(playlist);
+    if (sound) sound = playlist.sounds.get(sound.id) ?? playlist.sounds.getName(sound.name);
+    if (doc.documentName === "PlaylistSound" && !sound) return notify("warn", `couldn't find ${doc.name} in ${playlist.name}.`);
+  }
+  const target = sound ?? playlist;
+  if (target.playing) {
+    if (!toggle) return;
+    if (sound) await playlist.stopSound(sound);
+    else await playlist.stopAll();
+    return notify("info", `stopped ${target.name}.`);
+  }
+  if (!sound && !playlist.sounds.size) return notify("warn", `${playlist.name} has no tracks in it.`);
+  for (const other of game.playlists.playing) await other.stopAll();
+  if (sound) await playlist.playSound(sound);
+  // Foundry's "play all" does nothing for a Soundboard-only playlist: start its first track instead.
+  else if (playlist.mode === CONST.PLAYLIST_MODES.DISABLED) {
+    await playlist.playSound(playlist.sounds.get(playlist.playbackOrder[0]) ?? playlist.sounds.contents[0]);
+  }
+  else await playlist.playAll();
+  notify("info", `playing ${target.name}${sound ? ` (${playlist.name})` : ""}.`);
+}
+
+/* -------------------------------------------- */
+/*  Encounters (dnd5e)                          */
+/* -------------------------------------------- */
+
+/** Members of an encounter as [{actor, count}], with quantity formulas rolled and compendium monsters imported. */
+async function encounterMembers(encounter) {
+  const sys = encounter.system;
+  if (typeof sys.getPlaceableMembers === "function") { // dnd5e 5+
+    return (await sys.getPlaceableMembers()).map(m => ({ actor: m.actor, count: Number.isFinite(m.quantity?.value) ? m.quantity.value : 1 }));
+  }
+  // Older dnd5e encounter groups: members hold the actor itself and a quantity.
+  return Promise.all((sys.members ?? []).map(async m => {
+    let count = m.quantity?.value;
+    if (!Number.isFinite(count) && m.quantity?.formula) count = (await new Roll(m.quantity.formula).evaluate()).total;
+    return { actor: m.actor ?? m, count: Number.isFinite(count) ? count : 1 };
+  })).then(list => list.filter(m => m.actor?.documentName === "Actor" && m.count > 0));
+}
+
+/** The combat to add an encounter to: the current one if it's on (or not tied to) this scene, else one on this scene. */
+async function combatFor(scene) {
+  const current = game.combat;
+  if (current && (!current.scene || current.scene.id === scene.id)) return { combat: current, created: false };
+  const existing = game.combats.find(c => c.scene?.id === scene.id);
+  if (existing) {
+    await existing.activate();
+    return { combat: existing, created: false };
+  }
+  const combat = await CONFIG.Combat.documentClass.create({ scene: scene.id, active: true });
+  return { combat, created: true };
+}
+
+/** Place every creature in an encounter near the GM's view, add them to combat and roll their initiative. */
+async function runEncounter(encounter) {
+  const scene = getTargetScene();
+  if (!scene) return notify("warn", "there is no active scene to place the encounter on.");
+  const onCanvas = scene === canvas.scene;
+  const members = await encounterMembers(encounter);
+  if (!members.length) return notify("warn", `${encounter.name} has no creatures in it.`);
+
+  const centre = viewCentre(scene);
+  const extra = { hidden: game.settings.get(MODULE_ID, "hidden") };
+  if (onCanvas && canvas.level?.id) extra.level = canvas.level.id;
+  const size = scene.dimensions.size;
+  const taken = [];
+  const tokens = [];
+  for (const { actor, count } of members) {
+    for (let i = 0; i < count; i++) {
+      const tokenDoc = await actor.getTokenDocument(extra, { parent: scene });
+      // Several copies made at once all get the same "(n)" suffix: number them on from it.
+      const match = !tokenDoc.actorLink && tokenDoc.name?.match(/\((\d+)\)$/);
+      if (match && i) tokenDoc.updateSource({ name: tokenDoc.name.replace(/\(\d+\)$/, `(${Number(match[1]) + i})`) });
+      const { x, y } = findFreeSpot(scene, tokenDoc, centre, taken);
+      tokenDoc.updateSource({ x, y });
+      taken.push({ x, y, w: tokenDoc.width * size, h: tokenDoc.height * size });
+      tokens.push(tokenDoc.toObject());
+    }
+  }
+  const created = await scene.createEmbeddedDocuments("Token", tokens);
+  if (!created.length) return;
+  if (onCanvas) {
+    canvas.animatePan({ x: centre.x, y: centre.y });
+    canvas.ping(centre);
+  }
+
+  const { combat, created: isNew } = await combatFor(scene);
+  const inCombat = new Set(combat.combatants.map(c => c.tokenId));
+  const createdIds = new Set(created.map(t => t.id));
+  // A new combat also gets the player characters already on the scene (they roll their own initiative).
+  const pcs = isNew ? scene.tokens.filter(t => t.actor?.hasPlayerOwner && !inCombat.has(t.id) && !createdIds.has(t.id)) : [];
+  const combatants = await combat.createEmbeddedDocuments("Combatant", [...created, ...pcs].map(t => ({
+    tokenId: t.id, sceneId: scene.id, actorId: t.actorId, hidden: t.hidden
+  })));
+  const monsterIds = combatants.filter(c => createdIds.has(c.tokenId)).map(c => c.id);
+  if (monsterIds.length) await combat.rollInitiative(monsterIds);
+  ui.combat?.activate?.();
+  notify("info", `${encounter.name}: placed ${created.length} creature${created.length === 1 ? "" : "s"} on ${scene.name} `
+    + `and added ${isNew ? "them to a new combat" : "them to the combat"}.${combat.started ? "" : " Click Begin Combat when everyone has rolled."}`);
 }
 
 /* -------------------------------------------- */
@@ -486,12 +755,49 @@ function fieldsFor(binding) {
   return defaultFields();
 }
 
-/** Which description source an item uses: the mini's own choice, else the world default. */
-function itemTextFor(binding) {
-  if (ITEM_TEXT[binding?.itemText]) return binding.itemText;
-  const def = game.settings.get(MODULE_ID, "description")?.itemText;
-  return ITEM_TEXT[def] ? def : "chat";
+/** World default for which item fields are described. */
+function defaultItemFields() {
+  const cfg = game.settings.get(MODULE_ID, "description") ?? {};
+  if (Array.isArray(cfg.itemFields)) return cfg.itemFields.filter(k => ALL_ITEM_FIELDS.includes(k));
+  return legacyItemFields(cfg.itemText);
 }
+
+/** Whether a mini has its own item choices (as opposed to following the default). */
+const hasOwnItemFields = b => Array.isArray(b?.itemFields) || ["chat", "full", "unidentified"].includes(b?.itemText);
+
+/** The item fields a mini describes: its own choice, else the world default. */
+function itemFieldsFor(binding) {
+  if (Array.isArray(binding?.itemFields)) return binding.itemFields;
+  if (hasOwnItemFields(binding)) return legacyItemFields(binding.itemText);
+  return defaultItemFields();
+}
+
+/** Item details as [key, label, value] (dnd5e). Unrevealed unidentified items hide what dnd5e hides from players. */
+function itemDetails(item, fields, reveal) {
+  const s = item.system ?? {}, C = CONFIG.DND5E ?? {}, L = item.labels ?? {};
+  let subtitle = [];
+  try { subtitle = s.tooltipSubtitle ?? []; } catch { /* not a dnd5e item */ }
+  const type = (Array.isArray(subtitle) ? subtitle.filter(Boolean).join(" • ") : "")
+    || s.type?.label || i18nLabel(CONFIG.Item.typeLabels?.[item.type]);
+  const weight = s.weight?.value ? `${s.weight.value} ${i18nLabel(C.weightUnits?.[s.weight.units]?.abbreviation) || s.weight.units || ""}`.trim() : "";
+  let price = "";
+  try { price = s.priceLabel ?? ""; } catch { /* not a dnd5e item */ }
+  const hidden = reveal ? [] : ["rarity", "attunement", "properties", "damage", "price", "uses"];
+  return [
+    ["type", "Type", type],
+    ["rarity", "Rarity", i18nLabel(C.itemRarity?.[s.rarity])],
+    ["attunement", "Attunement", s.attunement ? i18nLabel(C.attunementTypes?.[s.attunement]) : ""],
+    ["properties", "Properties", (L.properties ?? []).map(p => p.label && game.i18n.localize(p.label)).filter(Boolean).join(", ")],
+    ["damage", "Damage", (Array.isArray(L.damages) ? L.damages : []).map(d => d.label ?? d.formula).filter(Boolean).join(", ")],
+    ["armor", "Armor class", L.armor],
+    ["range", "Range", L.range],
+    ["weight", "Weight", weight],
+    ["price", "Price", price],
+    ["uses", "Uses", s.uses?.max ? `${s.uses.value ?? 0} / ${s.uses.max}` : ""]
+  ].filter(([k, , v]) => fields.has(k) && !hidden.includes(k) && v && String(v).trim());
+}
+
+const detailsList = rows => `<dl class="dm-traits">${rows.map(([, k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
 
 /** Plain text (newlines) or HTML → HTML. */
 function asHtml(v) {
@@ -521,19 +827,31 @@ function actorCharacteristics(actor, fields) {
 function descriptionParts(doc, binding) {
   const s = doc.system ?? {};
   if (doc.documentName === "Item") {
-    const source = itemTextFor(binding);
-    const html = source === "full" ? s.description?.value
-      : source === "unidentified" ? s.unidentified?.description
-      : s.description?.chat || (s.identified === false ? s.unidentified?.description : s.description?.value);
-    return html ? [{ html }] : [];
+    const fields = new Set(itemFieldsFor(binding));
+    const unid = s.identified === false;
+    const reveal = !unid || fields.has("reveal");
+    const full = reveal ? s.description?.value : "";
+    const unidText = unid ? s.unidentified?.description : "";
+    const parts = [];
+    const rows = itemDetails(doc, fields, reveal);
+    if (rows.length) parts.push({ side: true, heading: "Details", html: detailsList(rows) });
+    const texts = [];
+    if (fields.has("chat")) {
+      const fallbackShownAnyway = unid ? fields.has("unidentified") : fields.has("full");
+      const t = s.description?.chat || (fallbackShownAnyway ? "" : unid ? unidText : full);
+      if (t) texts.push({ heading: "Chat description", html: t });
+    }
+    if (fields.has("full") && full) texts.push({ heading: "Description", html: full });
+    if (fields.has("unidentified") && unidText) texts.push({ heading: "Unidentified description", html: unidText });
+    if (texts.length === 1) texts[0].heading = "";
+    return [...parts, ...texts];
   }
   if (doc.documentName !== "Actor") return [];
   const d = s.details ?? {};
   const fields = new Set(fieldsFor(binding));
   const parts = [];
   const rows = actorCharacteristics(doc, fields);
-  if (rows.length) parts.push({ side: true, heading: "Characteristics", html: `<dl class="dm-traits">${rows.map(([, k, v]) =>
-    `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` });
+  if (rows.length) parts.push({ side: true, heading: "Characteristics", html: detailsList(rows) });
   if (fields.has("appearance") && d.appearance) parts.push({ heading: "Appearance", html: asHtml(d.appearance) });
   // dnd5e NPCs have a separate Public box. Characters have one Biography box, which players see minus its secret blocks
   // (older characters may still have a public biography: that wins).
@@ -554,7 +872,7 @@ function descriptionParts(doc, binding) {
 /** Hide an unidentified item's real name unless the GM chose to show a description that gives it away. */
 function publicName(doc, binding) {
   if (doc.documentName !== "Item" || doc.system?.identified !== false) return doc.name;
-  if (binding?.itemText === "full") return doc.name; // the GM chose to reveal it for this mini
+  if (itemFieldsFor(binding).includes("reveal")) return doc.name; // the GM chose to reveal it
   return doc.system.unidentified?.name || "Unidentified item";
 }
 
@@ -657,18 +975,18 @@ class MiniShowcase extends ApplicationV2 {
 /* -------------------------------------------- */
 
 /** Checkboxes for each category (on/off for all its fields) with its fields listed underneath. */
-function fieldPickerHTML(enabled) {
+function fieldPickerHTML(enabled, config = DESCRIBE, prefix = "f") {
   const on = new Set(enabled);
-  return `<div class="dm-picker">${Object.entries(DESCRIBE).map(([cat, c]) => {
+  return `<div class="dm-picker">${Object.entries(config).map(([cat, c]) => {
     const keys = Object.keys(c.fields);
     if (keys.length === 1) return `<div class="dm-cat"><label class="checkbox">
-      <input type="checkbox" name="f.${keys[0]}" ${on.has(keys[0]) ? "checked" : ""}> ${esc(c.label)}</label></div>`;
+      <input type="checkbox" name="${prefix}.${keys[0]}" ${on.has(keys[0]) ? "checked" : ""}> ${esc(c.label)}</label></div>`;
     return `<div class="dm-cat" data-cat="${cat}">
       <div class="dm-cat-row"><label class="checkbox"><input type="checkbox" class="dm-cat-toggle"> ${esc(c.label)}</label>
         <span class="dm-count"></span>
         <a class="dm-expand" data-tooltip="Choose individual fields"><i class="fa-solid fa-chevron-down"></i></a></div>
       <div class="dm-fields" hidden>${keys.map(k => `<label class="checkbox">
-        <input type="checkbox" name="f.${k}" ${on.has(k) ? "checked" : ""}> ${esc(c.fields[k])}</label>`).join("")}</div>
+        <input type="checkbox" name="${prefix}.${k}" ${on.has(k) ? "checked" : ""}> ${esc(c.fields[k])}</label>`).join("")}</div>
     </div>`;
   }).join("")}</div>`;
 }
@@ -696,12 +1014,11 @@ function wireFieldPicker(root, onResize) {
   }
 }
 
-const readFieldPicker = form => ALL_FIELDS.filter(k => form.elements[`f.${k}`]?.checked);
+const readFieldPicker = (form, config = DESCRIBE, prefix = "f") =>
+  fieldsOf(config).filter(k => form.elements[`${prefix}.${k}`]?.checked);
 
-function itemTextSelect(name, selected, defaultLabel = null) {
-  return `<select name="${name}">${defaultLabel ? `<option value="">${esc(defaultLabel)}</option>` : ""}
-    ${Object.entries(ITEM_TEXT).map(([k, v]) => `<option value="${k}" ${k === selected ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>`;
-}
+/** Same fields as the default (in any order)? */
+const sameFields = (a, b) => a.length === b.length && a.every(k => b.includes(k));
 
 class DescriptionSettings extends ApplicationV2 {
   static DEFAULT_OPTIONS = {
@@ -715,15 +1032,14 @@ class DescriptionSettings extends ApplicationV2 {
   };
 
   async _renderHTML() {
-    const cfg = game.settings.get(MODULE_ID, "description") ?? {};
     const div = document.createElement("div");
     div.innerHTML = `
       <p class="hint">What a <b>picture and description</b> tap shows. Tick a category for all of it, or open it
         (<i class="fa-solid fa-chevron-down"></i>) to pick single fields. Each mini can override this in its assign/reassign dialog.</p>
       <fieldset><legend>Characters &amp; monsters</legend>${fieldPickerHTML(defaultFields())}</fieldset>
-      <fieldset><legend>Items</legend><div class="form-group"><label>Show</label>
-        <div class="form-fields">${itemTextSelect("itemText", ITEM_TEXT[cfg.itemText] ? cfg.itemText : "chat")}</div></div>
-        <p class="hint">Unidentified items always show their unidentified name, unless a mini is set to the full description.</p></fieldset>
+      <fieldset><legend>Items</legend>${fieldPickerHTML(defaultItemFields(), ITEM_DESCRIBE, "i")}
+        <p class="hint">Unidentified items show their unidentified name and only what dnd5e shows players, unless
+          <i>Reveal unidentified items</i> is ticked.</p></fieldset>
       <footer class="form-footer">
         <button type="button" data-action="reset"><i class="fa-solid fa-rotate-left"></i> Defaults</button>
         <button type="submit"><i class="fa-solid fa-floppy-disk"></i> Save</button>
@@ -741,7 +1057,7 @@ class DescriptionSettings extends ApplicationV2 {
   }
 
   static async #onSubmit(event, form) {
-    await game.settings.set(MODULE_ID, "description", { fields: readFieldPicker(form), itemText: form.elements.itemText.value });
+    await game.settings.set(MODULE_ID, "description", { fields: readFieldPicker(form), itemFields: readFieldPicker(form, ITEM_DESCRIBE, "i") });
   }
 
   static async #onReset() {
@@ -754,18 +1070,26 @@ class DescriptionSettings extends ApplicationV2 {
 /*  Assign dialog                               */
 /* -------------------------------------------- */
 
-/** Ask the GM what a tag should be: pick an actor, or drag in any Actor/Item/Macro. Returns {uuid,label} or null. */
-async function promptAssign(uid, { label = "", currentUuid = null, action = "", fields = null, itemText = "", title = "New mini detected" } = {}) {
+/** Ask the GM what a tag should be: pick an actor, journal or playlist, or drag in anything supported. Returns {uuid, label, …} or null. */
+async function promptAssign(uid, { label = "", currentUuid = null, action = "", fields = null, itemFields = null, extras = [], title = "New mini detected" } = {}) {
+  // Things that happen too when the mini is tapped (e.g. boss music, the boss's encounter).
+  const extraDocs = await Promise.all((extras ?? []).map(async uuid => ({ uuid, doc: await fromUuid(uuid).catch(() => null) })));
   const actors = game.actors.filter(a => a.isOwner);
   const byType = Object.groupBy(actors, a => a.type);
   const typeOrder = Object.keys(byType).sort((a, b) => (a === "character" ? -1 : b === "character" ? 1 : a.localeCompare(b)));
   const typeLabel = t => game.i18n.localize(CONFIG.Actor.typeLabels?.[t] ?? t);
   let current = currentUuid ? await fromUuid(currentUuid) : null;
-  const options = (current && !actors.includes(current)
-    ? `<option value="${current.uuid}" selected>${esc(current.name)} (${current.documentName})</option>` : "")
+  const listed = d => actors.includes(d) || (["JournalEntry", "Playlist"].includes(d.documentName) && !d.pack && d.isOwner);
+  const options = (current && !listed(current)
+    ? `<option value="${current.uuid}" selected>${esc(current.name)} (${TYPE_LABELS[kindOf(current)]})</option>` : "")
     + typeOrder.map(t => `<optgroup label="${esc(typeLabel(t))}">${
       byType[t].sort((a, b) => a.name.localeCompare(b.name))
-        .map(a => `<option value="${a.uuid}" ${a === current ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</optgroup>`).join("");
+        .map(a => `<option value="${a.uuid}" ${a === current ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</optgroup>`).join("")
+    + [["Journal entries", game.journal], ["Playlists", game.playlists]].map(([groupLabel, collection]) => {
+      const docs = collection.filter(d => d.isOwner).sort((a, b) => a.name.localeCompare(b.name));
+      return docs.length ? `<optgroup label="${groupLabel}">${docs.map(d =>
+        `<option value="${d.uuid}" ${d === current ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</optgroup>` : "";
+    }).join("");
 
   const result = await DialogV2.prompt({
     window: { title, icon: "fa-solid fa-chess-knight" },
@@ -773,8 +1097,9 @@ async function promptAssign(uid, { label = "", currentUuid = null, action = "", 
     position: { width: 440 },
     content: `
       <p>Tag <span class="dm-uid">${esc(uid)}</span>: what is this mini?</p>
-      <div class="dm-drop"><i class="fa-solid fa-hand-pointer"></i> Drag an <b>Actor</b>, <b>Item</b> or <b>Macro</b> here
-        from the sidebar or a compendium, or choose an actor below.</div>
+      <div class="dm-drop dm-main-drop"><i class="fa-solid fa-hand-pointer"></i> Drag an <b>Actor</b>, <b>Encounter</b>, <b>Item</b>,
+        <b>Macro</b>, <b>Journal entry or page</b>, or <b>Playlist or track</b> here from the sidebar or a compendium,
+        or choose below.</div>
       <div class="form-group"><label>Assign to</label>
         <div class="form-fields"><select name="uuid" autofocus>${options}</select></div></div>
       <div class="form-group"><label>Mini label</label>
@@ -786,11 +1111,15 @@ async function promptAssign(uid, { label = "", currentUuid = null, action = "", 
         </select></div></div>
       <fieldset class="dm-describe"><legend>Description shows</legend>
         <div class="dm-for-actor">${fieldPickerHTML(fields ?? defaultFields())}</div>
-        <div class="dm-for-item form-group"><label>Item text</label><div class="form-fields">${
-          itemTextSelect("itemText", itemText, `Default: ${ITEM_TEXT[itemTextFor(null)]}`)}</div></div>
+        <div class="dm-for-item">${fieldPickerHTML(itemFields ?? defaultItemFields(), ITEM_DESCRIBE, "i")}</div>
+      </fieldset>
+      <fieldset class="dm-extras"><legend>Also on tap</legend>
+        <ul class="dm-extra-list"></ul>
+        <div class="dm-drop dm-extra-drop"><i class="fa-solid fa-plus"></i> Drag music, an encounter, a journal, a macro…
+          here to have it happen too, e.g. boss music and the boss's encounter.</div>
       </fieldset>`,
     render: (event, dialog) => {
-      const zone = dialog.element.querySelector(".dm-drop");
+      const zone = dialog.element.querySelector(".dm-main-drop");
       const select = dialog.element.querySelector("select[name=uuid]");
       const actionSel = dialog.element.querySelector("select[name=action]");
       // Only show the description options that apply to what's picked, and only for "picture and description".
@@ -815,21 +1144,56 @@ async function promptAssign(uid, { label = "", currentUuid = null, action = "", 
         if (!doc) return;
         select.querySelector("option.dm-dropped")?.remove();
         select.insertAdjacentHTML("afterbegin",
-          `<option class="dm-dropped" value="${doc.uuid}">${esc(doc.name)} (${doc.documentName}${doc.pack ? ", compendium" : ""})</option>`);
+          `<option class="dm-dropped" value="${doc.uuid}">${esc(doc.name)} (${TYPE_LABELS[kindOf(doc)]}${doc.pack ? ", compendium" : ""})</option>`);
         select.value = doc.uuid;
-        zone.innerHTML = `<i class="${TYPE_ICONS[doc.documentName]}"></i> ${esc(doc.name)}`;
+        zone.innerHTML = `<i class="${TYPE_ICONS[kindOf(doc)]}"></i> ${esc(doc.name)}`;
         sync();
       });
+
+      // "Also on tap" list: drop to add, × to remove.
+      const list = dialog.element.querySelector(".dm-extra-list");
+      const extraZone = dialog.element.querySelector(".dm-extra-drop");
+      const drawExtras = () => {
+        list.innerHTML = extraDocs.map(({ doc }, i) => `<li>
+          <i class="${doc ? TYPE_ICONS[kindOf(doc)] : "fa-solid fa-triangle-exclamation"}"></i>
+          <span>${doc ? esc(doc.name) : "Missing (deleted?)"}</span>
+          <small>${doc ? `${TYPE_LABELS[kindOf(doc)]}${doc.pack ? ", compendium" : ""}` : ""}</small>
+          <a class="dm-extra-remove" data-index="${i}" data-tooltip="Remove"><i class="fa-solid fa-xmark"></i></a></li>`).join("");
+        list.hidden = !extraDocs.length;
+        dialog.setPosition({ height: "auto" });
+      };
+      list.addEventListener("click", e => {
+        const remove = e.target.closest(".dm-extra-remove");
+        if (!remove) return;
+        extraDocs.splice(Number(remove.dataset.index), 1);
+        drawExtras();
+      });
+      extraZone.addEventListener("dragover", e => { e.preventDefault(); extraZone.classList.add("hover"); });
+      extraZone.addEventListener("dragleave", () => extraZone.classList.remove("hover"));
+      extraZone.addEventListener("drop", async e => {
+        e.preventDefault();
+        extraZone.classList.remove("hover");
+        const doc = await docFromDrop(e);
+        if (!doc) return;
+        if (doc.uuid === select.value) return notify("warn", `${doc.name} is already what this mini is.`);
+        if (extraDocs.some(x => x.uuid === doc.uuid)) return notify("warn", `${doc.name} is already in the list.`);
+        extraDocs.push({ uuid: doc.uuid, doc });
+        drawExtras();
+      });
+      drawExtras();
     },
     ok: {
       label: "Assign", icon: "fa-solid fa-check",
       callback: (event, button) => {
         const f = button.form.elements;
+        // Choices equal to the defaults are stored as "use the default", so later changes to the defaults apply.
         const picked = readFieldPicker(button.form);
-        const same = picked.join() === defaultFields().sort((a, b) => ALL_FIELDS.indexOf(a) - ALL_FIELDS.indexOf(b)).join(); // = default → keep following it
+        const pickedItem = readFieldPicker(button.form, ITEM_DESCRIBE, "i");
         return {
           uuid: f.uuid.value, label: f.label.value.trim(), action: f.action.value || null,
-          fields: same ? null : picked, sections: null, itemText: f.itemText.value || null
+          fields: sameFields(picked, defaultFields()) ? null : picked, sections: null,
+          itemFields: sameFields(pickedItem, defaultItemFields()) ? null : pickedItem, itemText: null,
+          extras: extraDocs.map(x => x.uuid).filter(u => u !== f.uuid.value)
         };
       }
     }
@@ -841,7 +1205,7 @@ async function promptAssign(uid, { label = "", currentUuid = null, action = "", 
 async function docFromDrop(event) {
   const data = TextEditorImpl().getDragEventData(event);
   if (!data?.uuid || !SUPPORTED.includes(data.type)) {
-    notify("warn", "drop an Actor, Item or Macro.");
+    notify("warn", "drop an Actor, Item, Macro, Journal entry or page, or Playlist or track.");
     return null;
   }
   return fromUuid(data.uuid);
@@ -883,12 +1247,7 @@ async function placeActor(actor) {
     }
   }
 
-  // Centre of the GM's view if they're looking at that scene, otherwise the scene's centre.
-  const rect = scene.dimensions.sceneRect;
-  const centre = onCanvas
-    ? { x: Math.clamp(canvas.stage.pivot.x, rect.left, rect.right), y: Math.clamp(canvas.stage.pivot.y, rect.top, rect.bottom) }
-    : { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-
+  const centre = viewCentre(scene);
   const extra = { hidden: game.settings.get(MODULE_ID, "hidden") };
   if (onCanvas && canvas.level?.id) extra.level = canvas.level.id; // v14 scene levels: use the level being viewed
   const tokenDoc = await actor.getTokenDocument(extra, { parent: scene });
@@ -903,13 +1262,24 @@ async function placeActor(actor) {
   notify("info", `placed ${created.name} on ${scene.name}.`);
 }
 
-/** Spiral outward from `centre` over grid cells until we find a spot not overlapping another token. */
-function findFreeSpot(scene, tokenDoc, centre) {
+/** Centre of the GM's view if they're looking at that scene, otherwise the scene's centre. */
+function viewCentre(scene) {
+  const rect = scene.dimensions.sceneRect;
+  return scene === canvas.scene
+    ? { x: Math.clamp(canvas.stage.pivot.x, rect.left, rect.right), y: Math.clamp(canvas.stage.pivot.y, rect.top, rect.bottom) }
+    : { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+}
+
+/**
+ * Spiral outward from `centre` over grid cells until we find a spot not overlapping another token.
+ * `taken`: extra {x, y, w, h} areas to avoid (tokens about to be created).
+ */
+function findFreeSpot(scene, tokenDoc, centre, taken = []) {
   const size = scene.dimensions.size;
   const w = tokenDoc.width * size;
   const h = tokenDoc.height * size;
   const rect = scene.dimensions.sceneRect;
-  const others = scene.tokens.map(t => ({ x: t.x, y: t.y, w: t.width * size, h: t.height * size }));
+  const others = [...scene.tokens.map(t => ({ x: t.x, y: t.y, w: t.width * size, h: t.height * size })), ...taken];
   const overlaps = (x, y) => others.some(o => x < o.x + o.w - 1 && x + w > o.x + 1 && y < o.y + o.h - 1 && y + h > o.y + 1);
   const inside = (x, y) => x >= rect.left && y >= rect.top && x + w <= rect.right && y + h <= rect.bottom;
   const snap = (x, y) => tokenDoc.getSnappedPosition({ x, y });
@@ -990,7 +1360,7 @@ async function writeTag(uid) {
   if (!doc) return notify("warn", "assign this mini to something first.");
   if (!Bridge.connected || !Bridge.reader) return notify("warn", "the NFC reader isn't connected.");
   if (busy) return notify("warn", "finish what you're doing first.");
-  busy = true; // taps that happen while we're writing shouldn't also place a token
+  busy = "write"; // taps that happen while we're writing shouldn't also place a token
   try {
     await _writeTag(uid, binding, doc);
   } finally {
@@ -1006,7 +1376,10 @@ async function _writeTag(uid, binding, doc) {
       content: `<p><b>${esc(doc.name)}</b> lives in this world only. Save a copy to the <b>Duel Minis Library</b>
         compendium so the mini works in any D&amp;D 5e world?</p>
         <p class="hint">The tag stores a link to the library copy (tags are far too small for the whole sheet).
-        Run this again after levelling up to refresh the library copy. Other worlds fall back to matching by name.</p>`,
+        Run this again after levelling up to refresh the library copy. Other worlds fall back to matching by name.</p>
+        ${isEncounter(doc) && (doc.system.members ?? []).some(m => m.uuid && !m.uuid.startsWith("Compendium."))
+          ? `<p class="hint"><b>Note:</b> some creatures in this encounter only exist in this world. Other worlds will
+            leave those out. Build the encounter from compendium monsters to take all of it with you.</p>` : ""}`,
       buttons: [
         { action: "library", label: "Save to library & write", icon: "fa-solid fa-book", default: true },
         { action: "name", label: "Just write (match by name)", icon: "fa-solid fa-tag" }
@@ -1057,9 +1430,11 @@ class BindingsManager extends ApplicationV2 {
   async _prepareContext() {
     const rows = await Promise.all(Object.entries(Bindings.all()).map(async ([uid, b]) => {
       const { doc, source, worldDoc } = await effectiveDoc(b);
+      const extras = await Promise.all((b.extras ?? []).map(async u => (await fromUuid(u).catch(() => null))?.name ?? "⚠ missing"));
       return {
+        extras,
         uid, label: b.label, name: doc?.name ?? (b.tag?.name ? `⚠ ${b.tag.name} (not in this world)` : "⚠ missing"),
-        missing: !doc, img: doc?.img ?? "icons/svg/mystery-man.svg", type: doc?.documentName ?? "",
+        missing: !doc, img: docImg(doc), type: kindOf(doc),
         written: !!b.written, fromTag: source === "tag" && !worldDoc, action: TAP_ACTIONS[b.action] ? b.action : null,
         worldName: worldDoc?.name ?? "", choice: (worldDoc && b.choice) || null
       };
@@ -1084,15 +1459,17 @@ class BindingsManager extends ApplicationV2 {
           <td>${esc(r.label || r.name)}${r.label ? `<br><small>${esc(r.name)}</small>` : ""}${r.choice ? `<br><small class="dm-choice-note">
               ${r.choice.use === "tag" ? `<b>Using the sticker's ${esc(r.choice.tagName)}</b>, not this world's ${esc(r.worldName)}`
                 : `<b>Using this world's ${esc(r.worldName)}</b>, not the sticker's ${esc(r.choice.tagName)}`}
-              <a data-action="flip" data-tooltip="Switch which one this mini uses"><i class="fa-solid fa-right-left"></i> switch</a></small>` : ""}</td>
-          <td>${r.type ? `<i class="${TYPE_ICONS[r.type]}" data-tooltip="${r.type}"></i>` : ""}
+              <a data-action="flip" data-tooltip="Switch which one this mini uses"><i class="fa-solid fa-right-left"></i> switch</a></small>` : ""}${
+            r.extras.length ? `<br><small class="dm-extras-note" data-tooltip="Also happens when tapped">
+              <i class="fa-solid fa-plus"></i> ${r.extras.map(esc).join(", ")}</small>` : ""}</td>
+          <td>${r.type ? `<i class="${TYPE_ICONS[r.type]}" data-tooltip="${TYPE_LABELS[r.type]}"></i>` : ""}
               ${r.fromTag ? `<i class="fa-solid fa-sd-card" data-tooltip="Comes from the sticker (not assigned in this world)"></i>`
                 : r.written ? `<i class="fa-solid fa-tag" data-tooltip="Written to the tag: works in other worlds"></i>` : ""}
               ${r.action ? `<i class="${TAP_ACTIONS[r.action].icon}" data-tooltip="When tapped: ${esc(TAP_ACTIONS[r.action].label)}"></i>` : ""}</td>
           <td class="dm-uid">${esc(r.uid)}</td>
           <td class="dm-actions">
             ${r.missing ? "" : `<a data-action="use" data-tooltip="Do what a tap does, now"><i class="fa-solid fa-play"></i></a>`}
-            <a data-action="reassign" data-tooltip="Reassign (or drag an Actor, Item or Macro onto this row)"><i class="fa-solid fa-pen-to-square"></i></a>
+            <a data-action="reassign" data-tooltip="Reassign (or drag an Actor, Item, Macro, Journal or Playlist onto this row)"><i class="fa-solid fa-pen-to-square"></i></a>
             ${r.missing ? "" : `<a data-action="write" data-tooltip="Write to tag (use this mini in other worlds)"><i class="fa-solid fa-tag"></i></a>`}
             <a data-action="remove" data-tooltip="Forget this tag"><i class="fa-solid fa-trash"></i></a>
           </td></tr>`).join("")
@@ -1103,7 +1480,7 @@ class BindingsManager extends ApplicationV2 {
       <div class="dm-status"><span class="dm-dot ${dot}"></span><span>${status}</span>
         <span class="dm-buttons">${findBtn ? `<button type="button" data-action="findReader"><i class="fa-solid fa-magnifying-glass"></i> Find my reader</button>` : ""}
         <button type="button" data-action="reconnect" data-tooltip="${esc(Bridge.url ?? "")}"><i class="fa-solid fa-rotate"></i> Reconnect</button></span></div>
-      <p class="hint">Reassign a mini with <i class="fa-solid fa-pen-to-square"></i> or by dragging an Actor, Item or Macro onto its row.
+      <p class="hint">Reassign a mini with <i class="fa-solid fa-pen-to-square"></i> or by dragging an Actor, Encounter, Item, Macro, Journal or Playlist onto its row.
         <i class="fa-solid fa-right-left"></i> switches between this world's assignment and what's written on the sticker.
         <i class="fa-solid fa-tag"></i> writes the mini's identity onto the sticker so it works in your other worlds.</p>
       <table><thead><tr><th></th><th>Mini</th><th></th><th>Tag UID</th><th></th></tr></thead><tbody>${body}</tbody></table>`;
@@ -1140,7 +1517,7 @@ class BindingsManager extends ApplicationV2 {
     const b = Bindings.get(target.closest("tr").dataset.uid);
     if (!b) return;
     const { doc } = await effectiveDoc(b);
-    if (doc) await tapDocument(doc, b);
+    if (doc) await tapMini(doc, b);
   }
 
   static async #onFlip(event, target) {
@@ -1151,14 +1528,7 @@ class BindingsManager extends ApplicationV2 {
   }
 
   static async #onReassign(event, target) {
-    const uid = target.closest("tr").dataset.uid;
-    const b = Bindings.get(uid);
-    const { doc } = await effectiveDoc(b);
-    const picked = await promptAssign(uid, { label: b?.label, currentUuid: b?.uuid ?? doc?.uuid, action: b?.action,
-      fields: b?.fields ?? (b?.sections ? fieldsFor(b) : null), itemText: ITEM_TEXT[b?.itemText] ? b.itemText : "", title: "Reassign mini" });
-    if (!picked) return;
-    const same = picked.uuid === b?.uuid;
-    await Bindings.set(uid, { ...picked, written: same ? b.written : null, choice: explicitChoice(b, picked.uuid) });
+    await setupMini(target.closest("tr").dataset.uid);
   }
 
   static async #onWrite(event, target) {
@@ -1199,5 +1569,7 @@ Hooks.once("ready", () => {
     if (data?.type === "show") MiniShowcase.show(data);
   });
   window.addEventListener("message", onPairMessage);
+  window.addEventListener("focus", () => Bridge.wake());
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) Bridge.wake(); });
   Bridge.connect();
 });
