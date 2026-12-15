@@ -158,12 +158,34 @@ def write_text(conn, text):
 
 
 # ---------------------------------------------------------------------------
+# ACR122U buzzer: by default the reader beeps as soon as a tag enters its field, even if the bridge never manages to
+# read it. The bridge turns that off and beeps itself once it has read the tag, so a beep means "Foundry got it".
+# (ACS pseudo-APDUs; they need a tag on the reader, so the very first tap after plugging the reader in still beeps
+# the old way.)
+# ---------------------------------------------------------------------------
+
+def set_detection_beep(conn, on):
+    """Turn the reader's own beep-on-detection on or off."""
+    conn.transmit([0xFF, 0x00, 0x52, 0xFF if on else 0x00, 0x00])
+
+
+def beep(conn, times=1):
+    """Short beep(s), LEDs left alone. Answers 90 <LED state>, so the status isn't checked."""
+    try:
+        conn.transmit([0xFF, 0x00, 0x40, 0x00, 0x04, 0x01, 0x01, times, 0x01])  # 100 ms on, 100 ms off, x times
+    except Exception as e:
+        log.debug("Beep failed: %s", e)
+
+
+# ---------------------------------------------------------------------------
 # Reader thread
 # ---------------------------------------------------------------------------
 
 class TagReader(threading.Thread):
-    def __init__(self, on_event, reader_hint="ACR122", interval=0.1):
+    def __init__(self, on_event, reader_hint="ACR122", interval=0.1, hardware_beep=False):
         super().__init__(daemon=True)
+        self.hardware_beep = hardware_beep  # True: leave the reader beeping on its own whenever it sees a tag
+        self.beep_set = False  # whether this reader's beep-on-detection has been set yet
         self.on_event = on_event
         self.reader_hint = reader_hint.lower()
         self.interval = interval
@@ -192,6 +214,7 @@ class TagReader(threading.Thread):
         name = str(reader) if reader else None
         if name != self.reader_name:
             self.reader_name = name
+            self.beep_set = False  # a replugged reader starts with its own beep on again
             log.info("Reader: %s", name or "none connected")
             self.on_event({"type": "status", "reader": name})
 
@@ -225,6 +248,7 @@ class TagReader(threading.Thread):
                 self.pending.remove(req)
                 try:
                     write_text(conn, req.get("text"))
+                    self._beep(conn, 2)  # double beep: written
                     log.info("Wrote to %s: %r", uid, req.get("text"))
                     self.on_event({"type": "writeResult", "id": req.get("id"), "ok": True,
                                    "uid": uid, "text": req.get("text")})
@@ -232,6 +256,25 @@ class TagReader(threading.Thread):
                     log.warning("Write to %s failed: %s", uid, e)
                     self.on_event({"type": "writeResult", "id": req.get("id"), "ok": False,
                                    "uid": uid, "error": str(e)})
+
+    @property
+    def _acs(self):
+        return "acr122" in (self.reader_name or "").lower()
+
+    def _setup_beep(self, conn):
+        if self.beep_set or not self._acs:
+            return
+        try:
+            set_detection_beep(conn, self.hardware_beep)
+            log.info("Reader beeps %s", "whenever it sees a tag (--hardware-beep)" if self.hardware_beep
+                     else "only when the bridge has read a mini")
+        except Exception as e:
+            log.info("Couldn't change the reader's beep: %s", e)
+        self.beep_set = True
+
+    def _beep(self, conn, times=1):
+        if conn and self._acs and not self.hardware_beep:
+            beep(conn, times)
 
     def _report_tag(self, uid, text, text_read=True):
         log.info("Tag detected: %s%s", uid, f"  text={text!r}" if text else "" if text_read else "  (sticker data not read)")
@@ -249,6 +292,8 @@ class TagReader(threading.Thread):
             conn = None
             try:
                 uid, conn = self._poll(reader)
+                if conn:
+                    self._setup_beep(conn)
                 # A quick tap can leave the reader while its data is still being read. Never drop it: the UID is
                 # enough for minis assigned in Foundry.
                 if self.reading and self.reading != uid:
@@ -282,6 +327,7 @@ class TagReader(threading.Thread):
                             text_read = "NDEF-formatted" in str(e)
                         self.reading, self.read_tries = None, 0
                         self._report_tag(uid, text, text_read)
+                        self._beep(conn)
                     self.current_uid = uid
                 self._handle_writes(uid, conn)
                 last_error = None
@@ -402,7 +448,7 @@ def start_pair_server(port, addresses):
 # WebSocket server
 # ---------------------------------------------------------------------------
 
-async def serve(host, port, reader_hint):
+async def serve(host, port, reader_hint, hardware_beep=False):
     clients = set()
     loop = asyncio.get_running_loop()
 
@@ -431,7 +477,7 @@ async def serve(host, port, reader_hint):
         for ws in list(clients):
             asyncio.ensure_future(_safe_send(ws, data))
 
-    tag_reader = TagReader(lambda m: loop.call_soon_threadsafe(broadcast, m), reader_hint)
+    tag_reader = TagReader(lambda m: loop.call_soon_threadsafe(broadcast, m), reader_hint, hardware_beep=hardware_beep)
 
     async def handler(ws, path=None):
         clients.add(ws)
@@ -467,6 +513,9 @@ def main():
                         "from another machine's address, see README)")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--reader", default="ACR122", help="substring of the reader name to use")
+    p.add_argument("--hardware-beep", action="store_true",
+                   help="let the reader beep by itself whenever a tag comes near it (its factory behaviour), instead of "
+                        "beeping only once the bridge has read the mini")
     p.add_argument("--print", action="store_true", help="just print what's tapped; don't start the WebSocket server")
     p.add_argument("--log-file", help="also write the log to this file")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -479,10 +528,10 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s", handlers=handlers or None)
 
     if args.print:
-        TagReader(lambda m: None, args.reader).run()
+        TagReader(lambda m: None, args.reader, hardware_beep=args.hardware_beep).run()
     else:
         try:
-            asyncio.run(serve(args.host, args.port, args.reader))
+            asyncio.run(serve(args.host, args.port, args.reader, args.hardware_beep))
         except KeyboardInterrupt:
             pass
 

@@ -114,4 +114,5 @@ A world actor and its own library copy (or an imported copy of it) count as the 
 | Is the reader seen? (Linux) | `pcsc_scan` |
 | Foundry can't find the reader | Manage minis → **Find my reader**. If the window that opens can't load, the bridge isn't running on that computer. |
 | A tap does nothing | Open the browser console (F12): every tap Foundry receives is logged as `duel-minis | tap: …`. If it isn't there, check the bridge log for `Tag detected`. Taps made while Foundry is still loading are held for 15 seconds and delivered once it connects. On Windows, re-run `setup-windows.bat` and answer **Y** to turning off the smart-card driver search. |
+| The reader beeps, or doesn't | The bridge turns off the reader's own beep and beeps once it has actually read the mini (twice after writing a sticker). No beep means the bridge didn't read it: hold the mini still on the reader a little longer. The first tap after plugging the reader in still beeps the old way. To get the reader's own beep back, start the bridge with `--hardware-beep`. |
 | Test Foundry without the reader | F12 console: `game.modules.get("duel-minis").api.simulateTap("TEST01")` |
