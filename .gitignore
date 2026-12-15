@@ -1,4 +1,5 @@
 # Library compendium data (LevelDB) lives with the Foundry install, not in git
+foundry-module/duel-minis/storage/
 foundry-module/duel-minis/packs/
 __pycache__/
 To-Do

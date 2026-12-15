@@ -22,7 +22,9 @@ The bridge runs on **the computer the reader is plugged into**, and that compute
    (Or copy `foundry-module/duel-minis` into the host's Foundry `Data/modules` folder by hand.)
 2. Enable **Duel Minis (NFC Miniatures)** in your world.
 
-Note: when you copy over a newer version of the module later, **don't delete its `packs` folder**. That folder holds your Mini Library. Foundry's own **Update** button may replace the whole module folder, so copy `Data/modules/duel-minis/packs` somewhere safe before updating that way, and put it back afterwards if it is gone.
+Your Mini Library is kept in the module's `storage` folder (`Data/modules/duel-minis/storage`). Foundry's **Update** button leaves that folder alone, so the library survives updates. If you copy a newer version over by hand, **don't delete the `storage` folder**.
+
+**Updating from 1.9.0 or older:** those versions kept the library in `packs/`, and Foundry's Update button deletes it. Before updating, copy `Data/modules/duel-minis/packs` somewhere safe. After the update, put its two folders (`mini-library-actors`, `mini-library-items`) into `Data/modules/duel-minis/storage/`, with Foundry on its setup screen (no world open).
 
 **On the DM PC (the reader plugs in here):**
 1. Plug in the reader. Windows normally installs its driver by itself. If the reader isn't recognised, install the ACS driver: `Other software/ACS-Unified-MSI-Win-4320.zip` on the USB drive that came with the reader.
@@ -53,7 +55,7 @@ If Windows Firewall asks about Python, allowing it on **Private networks** is fi
 ./setup-linux.sh
 ```
 
-The script installs pcscd/libccid, blacklists the kernel `pn533` driver, installs the bridge as a systemd user service, and copies the module into Foundry. After changing the module's code, run `./deploy-module.sh` and reload Foundry (F5). The deploy script never touches the module's `packs/` folder, which holds the Mini Library. On Linux the bridge listens on localhost only. If you need it on the network, add `--host 0.0.0.0` to `~/.config/systemd/user/duel-minis-bridge.service`.
+The script installs pcscd/libccid, blacklists the kernel `pn533` driver, installs the bridge as a systemd user service, and copies the module into Foundry. After changing the module's code, run `./deploy-module.sh` and reload Foundry (F5). The deploy script never touches the module's `storage/` folder, which holds the Mini Library. If it finds a library in the old `packs/` location, it moves it to `storage/` once. On Linux the bridge listens on localhost only. If you need it on the network, add `--host 0.0.0.0` to `~/.config/systemd/user/duel-minis-bridge.service`.
 
 ## Using it
 

@@ -14,11 +14,12 @@
   "esmodules": ["scripts/main.js"],
   "styles": ["styles/duel-minis.css"],
   "socket": true,
+  "persistentStorage": true,
   "packs": [
     {
       "name": "mini-library-actors",
       "label": "Duel Minis Library (Actors)",
-      "path": "packs/mini-library-actors",
+      "path": "storage/mini-library-actors",
       "type": "Actor",
       "system": "dnd5e",
       "ownership": { "PLAYER": "NONE", "ASSISTANT": "OWNER" }
@@ -26,7 +27,7 @@
     {
       "name": "mini-library-items",
       "label": "Duel Minis Library (Items)",
-      "path": "packs/mini-library-items",
+      "path": "storage/mini-library-items",
       "type": "Item",
       "system": "dnd5e",
       "ownership": { "PLAYER": "NONE", "ASSISTANT": "OWNER" }
